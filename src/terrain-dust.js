@@ -2,7 +2,7 @@ import { DynamicTexture } from '@babylonjs/core/Materials/Textures/dynamicTextur
 import { StandardMaterial } from '@babylonjs/core/Materials/standardMaterial.js';
 import { CreatePlane } from '@babylonjs/core/Meshes/Builders/planeBuilder.js';
 import { Mesh } from '@babylonjs/core/Meshes/mesh.js';
-import { Vector3 } from '@babylonjs/core/Maths/math.vector.js';
+import { Vector3, Quaternion } from '@babylonjs/core/Maths/math.vector.js';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 
 const randomSource = seed => () => {
@@ -38,6 +38,28 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
   // Warm the same translucent, non-uniformly scaled variant as live wisps.
   prototype.visibility = 0.5; prototype.scaling.set(0.20, 0.12, 1);
   prototype.isPickable = false; prototype.setEnabled(false); glow?.addExcludedMesh(prototype);
+  const trailTexture = new DynamicTexture('terrain-dust-strands', { width: 64, height: 128 }, scene, false);
+  const trailContext = trailTexture.getContext(), trailPixels = trailContext.createImageData(64, 128);
+  const grain = randomSource(4107);
+  for (let y = 0; y < 128; y++) for (let x = 0; x < 64; x++) {
+    const t = y / 127, across = x / 63;
+    const center = 0.5 + Math.sin(t * 12) * 0.07 + Math.sin(t * 29) * 0.025;
+    const width = 0.10 + Math.sin(t * Math.PI) * 0.075;
+    const body = Math.exp(-2 * ((across - center) / width) ** 2);
+    const fringe = Math.exp(-2 * ((across - center - 0.14 * Math.sin(t * 8)) / (width * 1.8)) ** 2) * 0.3;
+    const taper = Math.sin(t * Math.PI) ** 0.9;
+    const broken = 0.45 + 0.55 * Math.sin(t * 23 + 1) ** 2;
+    trailPixels.data.set([255, 255, 255, Math.min(205, (body + fringe) * 185) * taper * broken * (0.48 + grain() * 0.52)], (y * 64 + x) * 4);
+  }
+  trailContext.putImageData(trailPixels, 0, 0); trailTexture.hasAlpha = true; trailTexture.update();
+  const trailMaterial = new StandardMaterial('terrain-dust-trail-material', scene);
+  trailMaterial.diffuseTexture = trailTexture; trailMaterial.useAlphaFromDiffuseTexture = true;
+  trailMaterial.disableLighting = true; trailMaterial.emissiveColor.copyFrom(material.emissiveColor);
+  trailMaterial.diffuseColor.set(0, 0, 0); trailMaterial.specularColor.set(0, 0, 0);
+  trailMaterial.transparencyMode = StandardMaterial.MATERIAL_ALPHABLEND; trailMaterial.allowShaderHotSwapping = false;
+  const trailPrototype = prototype.clone('terrain-dust-trail-prototype', null, true);
+  trailPrototype.material = trailMaterial; trailPrototype.billboardMode = Mesh.BILLBOARDMODE_NONE;
+  trailPrototype.scaling.set(0.10, 0.8, 1); trailPrototype.setEnabled(false); glow?.addExcludedMesh(trailPrototype);
   const particles = new Set(); let disposed = false;
   const remove = particle => {
     particles.delete(particle); glow?.removeExcludedMesh(particle.mesh);
@@ -49,7 +71,7 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
   };
   const spawn = (owner, stage, tileIndex, random, now, position, emitter = null) => {
     const anchor = new TransformNode(`terrain-dust-anchor-${stage}`, scene); anchor.parent = owner;
-    const mesh = prototype.clone(`terrain-dust-${stage}`, anchor, true);
+    const mesh = (stage === 3 && emitter ? trailPrototype : prototype).clone(`terrain-dust-${stage}`, anchor, true);
     mesh.setEnabled(true); mesh.visibility = 0; mesh.isPickable = false;
     mesh.metadata = { terrainDust: true, dustStage: stage, tileIndex,
       dustOrigin: emitter ? (stage === 2 ? 'side' : 'fragment') : 'crack', emitterPart: emitter?.part,
@@ -79,8 +101,10 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
     Vector3.TransformCoordinates(point, mesh.computeWorldMatrix(true)), inverseOwner);
   return {
     async warm() {
-      prototype.computeWorldMatrix(true);
-      while (!disposed && !prototype.isReady(true)) await new Promise(resolve => setTimeout(resolve, 16));
+      for (const mesh of [prototype, trailPrototype]) {
+        mesh.computeWorldMatrix(true);
+        while (!disposed && !mesh.isReady(true)) await new Promise(resolve => setTimeout(resolve, 16));
+      }
     },
     emit(crack, stage, seed, now = performance.now(), { count: requestedCount } = {}) {
       if (disposed || crack.isDisposed()) return;
@@ -158,40 +182,45 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
         if (t < 0) continue;
         const spread = Math.sin(t * Math.PI / 2), size = particle.size * (0.65 + spread * 0.7);
         if (particle.emitter) {
+          const inverse = particle.owner.computeWorldMatrix(true).clone().invert();
           if (!particle.release) {
             const emitter = particle.emitter, elapsed = Math.max(0, now - particle.previousTime);
-            const inverse = particle.owner.computeWorldMatrix(true).clone().invert();
             const current = emitter.mesh.isDisposed() ? particle.previous.clone() : inOwner(emitter.mesh, emitter.point, inverse);
-            const releaseAt = particle.start + (reducedMotion ? 55 : 90);
             if (elapsed > 0) particle.velocity.copyFrom(current.subtract(particle.previous).scale(1000 / elapsed));
-            if (now < releaseAt) particle.anchor.position.copyFrom(current);
-            else {
-              // Sample the release once. Later movement of the heavy clod no
-              // longer pulls this lightweight wisp down with it.
-              const fraction = elapsed ? Math.max(0, Math.min(1, (releaseAt - particle.previousTime) / elapsed)) : 1;
-              const position = Vector3.Lerp(particle.previous, current, fraction);
-              const velocity = particle.velocity.scale(0.12);
-              velocity.x = Math.max(-0.3, Math.min(0.3, velocity.x));
-              velocity.y = Math.max(-0.7, Math.min(0.3, velocity.y));
-              velocity.z = Math.max(-0.3, Math.min(0.3, velocity.z));
-              particle.release = { position, velocity, time: releaseAt };
-              Object.assign(particle.mesh.metadata, { dustReleased: true, releaseTime: releaseAt,
-                releasePosition: position.asArray(), releaseVelocity: velocity.asArray() });
+            particle.head = current;
+            if (t >= 0.65) {
+              particle.release = { position: current.clone(), velocity: particle.velocity.scale(0.45), time: now };
+              particle.mesh.metadata.dustReleased = true;
             }
             particle.previous.copyFrom(current); particle.previousTime = now;
+          } else {
+            const seconds = (now - particle.release.time) / 1000;
+            particle.head = particle.release.position.add(particle.release.velocity.scale((1 - Math.exp(-7 * seconds)) / 7));
           }
-          if (particle.release) {
-            // Exact integral of velocity relaxing toward a gentle upward drift.
-            // Frame-rate changes do not accumulate positional error after release.
-            const release = particle.release, seconds = Math.max(0, now - release.time) / 1000;
-            const decayIntegral = (1 - Math.exp(-10 * seconds)) / 10;
-            const driftIntegral = seconds - decayIntegral;
-            particle.anchor.position.copyFrom(release.position).addInPlace(release.velocity.scale(decayIntegral));
-            particle.anchor.position.addInPlaceFromFloats(particle.dx * driftIntegral,
-              (reducedMotion ? 0.12 : 0.32) * driftIntegral, particle.dz * driftIntegral);
-          }
-        } else particle.anchor.position.set(particle.x + particle.dx * spread, particle.y + particle.rise * spread, particle.z + particle.dz * spread);
-        particle.mesh.scaling.set(size, size * (0.55 + 0.15 * t), 1);
+          // The trailing end lags behind material dragged from the crack. This
+          // is a soft tapered sheet, aligned to the real 3D fall, not a beam.
+          const head = particle.head;
+          let tail = Vector3.Lerp(new Vector3(particle.x, particle.y, particle.z), head, 0.18);
+          const direction = tail.subtract(head), distance = direction.length();
+          const length = Math.max(0.08, Math.min(reducedMotion ? 0.38 : 0.85, distance));
+          const along = distance > 0.001 ? direction.scale(1 / distance) : new Vector3(0, 1, 0);
+          tail = head.add(along.scale(length));
+          const middle = head.add(tail).scale(0.5);
+          const camera = scene.activeCamera;
+          const eye = camera ? Vector3.TransformCoordinates(camera.globalPosition, inverse) : middle.add(new Vector3(0, 0, -1));
+          let across = Vector3.Cross(eye.subtract(middle), along);
+          if (across.lengthSquared() < 1e-8) across = Vector3.Cross(new Vector3(1, 0, 0), along);
+          across.normalize();
+          const normal = Vector3.Cross(across, along).normalize();
+          particle.anchor.position.copyFrom(middle);
+          particle.mesh.rotationQuaternion = Quaternion.RotationQuaternionFromAxis(across, along, normal);
+          const width = (0.055 + particle.size * 0.18) * (1 + t * 0.25);
+          particle.mesh.scaling.set(width, length, 1);
+          Object.assign(particle.mesh.metadata, { dustTrail: true, trailHead: head.asArray(), trailTail: tail.asArray(), trailLength: length, trailWidth: width });
+        } else {
+          particle.anchor.position.set(particle.x + particle.dx * spread, particle.y + particle.rise * spread, particle.z + particle.dz * spread);
+          particle.mesh.scaling.set(size, size * (0.55 + 0.15 * t), 1);
+        }
         particle.mesh.visibility = Math.sin(Math.PI * t) ** 1.4 * (reducedMotion ? 0.45 : 0.85);
       }
     },
@@ -200,6 +229,7 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
       if (disposed) return;
       disposed = true; clear(); glow?.removeExcludedMesh(prototype);
       prototype.dispose(false, false); material.dispose(false, false); texture.dispose();
+      glow?.removeExcludedMesh(trailPrototype); trailPrototype.dispose(false, false); trailMaterial.dispose(false, false); trailTexture.dispose();
     },
   };
 }

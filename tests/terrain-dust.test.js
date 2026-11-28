@@ -33,6 +33,7 @@ for (const reducedMotion of [false, true]) test(`dust bursts share resources, fo
     const originalMaterials = [...scene.materials], originalTextures = [...scene.textures];
     const original = Array.from(first.getVerticesData('position'));
     const dust = createTerrainDust(scene, { reducedMotion, glow });
+    const startupTextureWrites = textureWrites;
     // NullEngine does not compile GPU effects. Control only readiness while the
     // real resource graph and update/expiry paths run; Chrome verifies the shader.
     let gpuReady = false;
@@ -66,7 +67,7 @@ for (const reducedMotion of [false, true]) test(`dust bursts share resources, fo
       dust.update(now + 2000);
       assert.equal(particles().length, 0); assert.equal(scene.meshes.length, baseline.meshes); assert.equal(scene.transformNodes.length, baseline.nodes);
     }
-    assert.equal(textureWrites, 1, 'emitting and updating bursts cannot regenerate the procedural texture');
+    assert.equal(textureWrites, startupTextureWrites, 'emitting and updating bursts cannot regenerate the shared procedural textures');
     assert.deepEqual(Array.from(first.getVerticesData('position')), original);
     gpuReady = false; dust.emit(first, 1, 18, 90000);
     particles().forEach(mesh => { mesh.isReady = () => gpuReady; }); dust.update(92500);
@@ -80,7 +81,7 @@ for (const reducedMotion of [false, true]) test(`dust bursts share resources, fo
   } finally { scene.dispose(); engine.dispose(); }
 });
 
-test('side bursts cover the stone faces and fragment dust separates, rises and expires independently after release', () => {
+test('side bursts cover stone faces and falling fragments stretch bounded, correctly oriented dust trails', () => {
   const engine = new NullEngine(), scene = new Scene(engine);
   engine.createCanvas = (width, height) => ({ width, height, getContext: () => ({
     createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }), putImageData() {},
@@ -138,42 +139,51 @@ test('side bursts cover the stone faces and fragment dust separates, rises and e
     }
     particles().forEach(p => { p.isReady = () => true; }); dust.update(2001);
     root.rotation.y = .7; root.position.y = -.8; root.scaling.setAll(.86); dust.update(2070);
+    const renderedTrail = particle => {
+      const positions = particle.getVerticesData('position'), world = particle.computeWorldMatrix(true);
+      const xs = positions.filter((_, i) => i % 3 === 0), ys = positions.filter((_, i) => i % 3 === 1);
+      const midX = (Math.min(...xs) + Math.max(...xs)) / 2, midY = (Math.min(...ys) + Math.max(...ys)) / 2;
+      const head = Vector3.TransformCoordinates(new Vector3(midX, Math.min(...ys), 0), world);
+      const tail = Vector3.TransformCoordinates(new Vector3(midX, Math.max(...ys), 0), world);
+      const left = Vector3.TransformCoordinates(new Vector3(Math.min(...xs), midY, 0), world);
+      const right = Vector3.TransformCoordinates(new Vector3(Math.max(...xs), midY, 0), world);
+      return { head, tail, length: Vector3.Distance(head, tail), width: Vector3.Distance(left, right) };
+    };
+    const earlyLengths = new Map();
     for (const particle of particles()) {
       const expected = Vector3.TransformCoordinates(Vector3.FromArray(particle.metadata.emitterLocalPoint), mesh.computeWorldMatrix(true));
-      particle.computeWorldMatrix(true);
-      assert.ok(Vector3.Distance(expected, particle.getAbsolutePosition()) < .007, 'new dust must inherit the actual rotated and lowered emitter pose, allowing its small initial drift');
+      const trail = renderedTrail(particle);
+      earlyLengths.set(particle.uniqueId, trail.length);
+      assert.ok(Vector3.Distance(expected, trail.head) < 1e-5, 'the end of the actual rendered trail must meet the rotated, lowered emitter');
       const originalSurface = surfacePoints.get(particle.uniqueId), surfaceWorld = Vector3.TransformCoordinates(originalSurface.point, mesh.computeWorldMatrix(true));
-      const visibleClearance = particle.getAbsolutePosition().subtract(surfaceWorld);
+      const visibleClearance = trail.head.subtract(surfaceWorld);
       assert.ok(Math.abs(visibleClearance.length() - originalSurface.distance * .86) < .008, 'rotation and shrink must preserve the small surface gap rather than erase it');
       assert.ok(Vector3.Dot(visibleClearance.normalize(), expected.subtract(surfaceWorld).normalize()) > .9, 'the surface gap must turn with the fragment');
       assert.equal(particle.metadata.dustOrigin, 'fragment'); assert.equal(particle.metadata.emitterId, mesh.uniqueId);
+      assert.ok(trail.length > trail.width * 3, 'falling dust must visibly stretch along the fall rather than stay a round puff');
+      assert.ok(trail.tail.y > trail.head.y + .3, 'the slower dust end must lag above the falling fragment');
     }
-    const replay = (moveSourceAway, coarseSteps = false) => {
-      dust.clear(owner); root.position.setAll(0); root.rotation.setAll(0); root.scaling.setAll(1);
-      dust.emitFragments([fragment], 3, 7, owner, 10000);
-      particles().forEach(p => { p.isReady = () => true; }); dust.update(10001);
-      for (let now = 10020; now <= 10200; now += 20) { root.position.y = -(now - 10000) * .002; dust.update(now); }
-      assert.ok(particles().length > 0 && particles().every(p => p.metadata.dustReleased), 'the independence check must start after the short source-follow phase');
-      const release = particles().map(p => structuredClone([p.metadata.releaseTime, p.metadata.releasePosition, p.metadata.releaseVelocity]));
-      const samples = [];
-      for (let now = 10220; now <= 10400; now += 20) {
-        root.position.set(moveSourceAway ? 20 : 0, moveSourceAway ? -100 : -(now - 10000) * .002, 0);
-        root.rotation.z = moveSourceAway ? 1.3 : 0;
-        if (!coarseSteps || now === 10300 || now === 10400) dust.update(now);
-        if (now === 10300 || now === 10400) samples.push(particles().map(p => p.parent.position.asArray()));
-      }
-      assert.deepEqual(particles().map(p => [p.metadata.releaseTime, p.metadata.releasePosition, p.metadata.releaseVelocity]), release, 'release state must be captured once, never replaced by a later emitter pose');
-      assert.ok(samples[0].length > 0 && samples[0].length === samples[1].length);
-      samples[1].forEach((position, i) => assert.ok(position[1] > samples[0][i][1] + .005, 'light dust must begin rising while the heavy source continues falling'));
-      return samples;
-    };
-    const control = replay(false), moved = replay(true), sparse = replay(true, true);
-    assert.deepEqual(moved, control, 'moving or rotating the source after release cannot drag its existing dust');
-    assert.deepEqual(sparse, control, 'released motion must remain stable when render updates are skipped');
+    root.position.y = -2; dust.update(2200);
+    assert.ok(particles().some(p => renderedTrail(p).length > earlyLengths.get(p.uniqueId) + .04), 'continued falling must lengthen the lagging trail');
+    for (const particle of particles()) {
+      const before = renderedTrail(particle), inverse = owner.computeWorldMatrix(true).clone().invert();
+      const localHead = Vector3.TransformCoordinates(before.head, inverse), localTail = Vector3.TransformCoordinates(before.tail, inverse);
+      owner.rotation.y += .4;
+      const world = owner.computeWorldMatrix(true), after = renderedTrail(particle);
+      assert.ok(Vector3.Distance(after.head, Vector3.TransformCoordinates(localHead, world)) < 1e-5);
+      assert.ok(Vector3.Distance(after.tail, Vector3.TransformCoordinates(localTail, world)) < 1e-5, 'both ends of the 3D trail must turn with the board');
+      assert.ok(after.length < 2 && after.width < .3, 'a dust wisp cannot become an unbounded beam');
+    }
+    root.position.y = -4; dust.update(2370);
+    assert.ok(particles().length > 0, 'late fade checks must still observe live trails');
+    assert.ok(particles().every(p => p.visibility >= 0 && p.visibility <= 1 && renderedTrail(p).length < 2));
     dust.update(50000); assert.equal(particles().length, 0);
     assert.deepEqual(Array.from(mesh.getVerticesData('position')), positions);
     assert.deepEqual(Array.from(mesh.getVerticesData('normal')), normals);
     assert.deepEqual(Array.from(target.getPositions()), rendered);
+    dust.emitFragments([fragment], 3, 9, owner, 51000);
+    particles().forEach(p => { p.isReady = () => true; }); dust.update(51001); dust.update(51100);
+    assert.ok(particles().some(p => p.metadata.dustTrail && p.visibility > 0), 'cleanup must also be exercised during a visible trail');
     dust.dispose(); mesh.morphTargetManager = null; manager.dispose(); mesh.dispose(); root.dispose(); owner.dispose();
     assert.equal(scene.meshes.length, 0); assert.equal(scene.geometries.length, 0); assert.equal(scene.transformNodes.length, 0); assert.equal(scene.textures.length, 0);
   } finally { scene.dispose(); engine.dispose(); }
