@@ -202,7 +202,7 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
           const head = particle.head;
           let tail = Vector3.Lerp(new Vector3(particle.x, particle.y, particle.z), head, 0.18);
           const direction = tail.subtract(head), distance = direction.length();
-          const length = Math.max(0.08, Math.min(reducedMotion ? 0.38 : 0.85, distance));
+          const length = Math.max(0.08, Math.min(reducedMotion ? 0.60 : 1.45, distance * 1.4));
           const along = distance > 0.001 ? direction.scale(1 / distance) : new Vector3(0, 1, 0);
           tail = head.add(along.scale(length));
           const middle = head.add(tail).scale(0.5);
@@ -214,7 +214,7 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
           const normal = Vector3.Cross(across, along).normalize();
           particle.anchor.position.copyFrom(middle);
           particle.mesh.rotationQuaternion = Quaternion.RotationQuaternionFromAxis(across, along, normal);
-          const width = (0.055 + particle.size * 0.18) * (1 + t * 0.25);
+          const width = (0.055 + particle.size * 0.18) * (1 + t * 0.25) * 1.7;
           particle.mesh.scaling.set(width, length, 1);
           Object.assign(particle.mesh.metadata, { dustTrail: true, trailHead: head.asArray(), trailTail: tail.asArray(), trailLength: length, trailWidth: width });
         } else {
