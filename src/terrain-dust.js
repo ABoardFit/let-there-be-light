@@ -158,18 +158,38 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
         if (t < 0) continue;
         const spread = Math.sin(t * Math.PI / 2), size = particle.size * (0.65 + spread * 0.7);
         if (particle.emitter) {
-          const emitter = particle.emitter, dt = Math.max(0, now - particle.previousTime) / 1000;
-          const inverse = particle.owner.computeWorldMatrix(true).clone().invert();
-          const current = emitter.mesh.isDisposed() ? particle.previous.clone() : inOwner(emitter.mesh, emitter.point, inverse);
-          if (dt > 0) particle.velocity.copyFrom(current.subtract(particle.previous).scale(1 / dt));
-          if (t < 0.28) particle.anchor.position.copyFrom(current);
-          else {
-            particle.anchor.position.addInPlace(particle.velocity.scale(dt * 0.65));
-            particle.anchor.position.y -= dt * 0.12;
+          if (!particle.release) {
+            const emitter = particle.emitter, elapsed = Math.max(0, now - particle.previousTime);
+            const inverse = particle.owner.computeWorldMatrix(true).clone().invert();
+            const current = emitter.mesh.isDisposed() ? particle.previous.clone() : inOwner(emitter.mesh, emitter.point, inverse);
+            const releaseAt = particle.start + (reducedMotion ? 55 : 90);
+            if (elapsed > 0) particle.velocity.copyFrom(current.subtract(particle.previous).scale(1000 / elapsed));
+            if (now < releaseAt) particle.anchor.position.copyFrom(current);
+            else {
+              // Sample the release once. Later movement of the heavy clod no
+              // longer pulls this lightweight wisp down with it.
+              const fraction = elapsed ? Math.max(0, Math.min(1, (releaseAt - particle.previousTime) / elapsed)) : 1;
+              const position = Vector3.Lerp(particle.previous, current, fraction);
+              const velocity = particle.velocity.scale(0.12);
+              velocity.x = Math.max(-0.3, Math.min(0.3, velocity.x));
+              velocity.y = Math.max(-0.7, Math.min(0.3, velocity.y));
+              velocity.z = Math.max(-0.3, Math.min(0.3, velocity.z));
+              particle.release = { position, velocity, time: releaseAt };
+              Object.assign(particle.mesh.metadata, { dustReleased: true, releaseTime: releaseAt,
+                releasePosition: position.asArray(), releaseVelocity: velocity.asArray() });
+            }
+            particle.previous.copyFrom(current); particle.previousTime = now;
           }
-          particle.anchor.position.x += particle.dx * dt;
-          particle.anchor.position.z += particle.dz * dt;
-          particle.previous.copyFrom(current); particle.previousTime = now;
+          if (particle.release) {
+            // Exact integral of velocity relaxing toward a gentle upward drift.
+            // Frame-rate changes do not accumulate positional error after release.
+            const release = particle.release, seconds = Math.max(0, now - release.time) / 1000;
+            const decayIntegral = (1 - Math.exp(-10 * seconds)) / 10;
+            const driftIntegral = seconds - decayIntegral;
+            particle.anchor.position.copyFrom(release.position).addInPlace(release.velocity.scale(decayIntegral));
+            particle.anchor.position.addInPlaceFromFloats(particle.dx * driftIntegral,
+              (reducedMotion ? 0.12 : 0.32) * driftIntegral, particle.dz * driftIntegral);
+          }
         } else particle.anchor.position.set(particle.x + particle.dx * spread, particle.y + particle.rise * spread, particle.z + particle.dz * spread);
         particle.mesh.scaling.set(size, size * (0.55 + 0.15 * t), 1);
         particle.mesh.visibility = Math.sin(Math.PI * t) ** 1.4 * (reducedMotion ? 0.45 : 0.85);

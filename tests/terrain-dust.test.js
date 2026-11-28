@@ -80,7 +80,7 @@ for (const reducedMotion of [false, true]) test(`dust bursts share resources, fo
   } finally { scene.dispose(); engine.dispose(); }
 });
 
-test('side bursts cover all stone faces and falling bursts follow the rendered, morphed fragment before descending', () => {
+test('side bursts cover the stone faces and fragment dust separates, rises and expires independently after release', () => {
   const engine = new NullEngine(), scene = new Scene(engine);
   engine.createCanvas = (width, height) => ({ width, height, getContext: () => ({
     createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }), putImageData() {},
@@ -148,10 +148,29 @@ test('side bursts cover all stone faces and falling bursts follow the rendered, 
       assert.ok(Vector3.Dot(visibleClearance.normalize(), expected.subtract(surfaceWorld).normalize()) > .9, 'the surface gap must turn with the fragment');
       assert.equal(particle.metadata.dustOrigin, 'fragment'); assert.equal(particle.metadata.emitterId, mesh.uniqueId);
     }
-    for (let now = 2090; now <= 2370; now += 20) { root.position.y -= .08; dust.update(now); }
-    assert.ok(particles().length > 0, 'the late-position check must observe live particles');
-    assert.ok(particles().every(p => p.parent.position.y < -1), 'falling dust must leave the original tile top instead of hovering there');
-    dust.update(5000); assert.equal(particles().length, 0);
+    const replay = (moveSourceAway, coarseSteps = false) => {
+      dust.clear(owner); root.position.setAll(0); root.rotation.setAll(0); root.scaling.setAll(1);
+      dust.emitFragments([fragment], 3, 7, owner, 10000);
+      particles().forEach(p => { p.isReady = () => true; }); dust.update(10001);
+      for (let now = 10020; now <= 10200; now += 20) { root.position.y = -(now - 10000) * .002; dust.update(now); }
+      assert.ok(particles().length > 0 && particles().every(p => p.metadata.dustReleased), 'the independence check must start after the short source-follow phase');
+      const release = particles().map(p => structuredClone([p.metadata.releaseTime, p.metadata.releasePosition, p.metadata.releaseVelocity]));
+      const samples = [];
+      for (let now = 10220; now <= 10400; now += 20) {
+        root.position.set(moveSourceAway ? 20 : 0, moveSourceAway ? -100 : -(now - 10000) * .002, 0);
+        root.rotation.z = moveSourceAway ? 1.3 : 0;
+        if (!coarseSteps || now === 10300 || now === 10400) dust.update(now);
+        if (now === 10300 || now === 10400) samples.push(particles().map(p => p.parent.position.asArray()));
+      }
+      assert.deepEqual(particles().map(p => [p.metadata.releaseTime, p.metadata.releasePosition, p.metadata.releaseVelocity]), release, 'release state must be captured once, never replaced by a later emitter pose');
+      assert.ok(samples[0].length > 0 && samples[0].length === samples[1].length);
+      samples[1].forEach((position, i) => assert.ok(position[1] > samples[0][i][1] + .005, 'light dust must begin rising while the heavy source continues falling'));
+      return samples;
+    };
+    const control = replay(false), moved = replay(true), sparse = replay(true, true);
+    assert.deepEqual(moved, control, 'moving or rotating the source after release cannot drag its existing dust');
+    assert.deepEqual(sparse, control, 'released motion must remain stable when render updates are skipped');
+    dust.update(50000); assert.equal(particles().length, 0);
     assert.deepEqual(Array.from(mesh.getVerticesData('position')), positions);
     assert.deepEqual(Array.from(mesh.getVerticesData('normal')), normals);
     assert.deepEqual(Array.from(target.getPositions()), rendered);
