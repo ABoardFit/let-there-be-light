@@ -81,7 +81,7 @@ for (const reducedMotion of [false, true]) test(`dust bursts share resources, fo
   } finally { scene.dispose(); engine.dispose(); }
 });
 
-test('side bursts cover stone faces and falling fragments stretch bounded, correctly oriented dust trails', () => {
+test('fresh dust follows the falling surface while older gas stays near birth, widens and fades first', () => {
   const engine = new NullEngine(), scene = new Scene(engine);
   engine.createCanvas = (width, height) => ({ width, height, getContext: () => ({
     createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }), putImageData() {},
@@ -135,36 +135,41 @@ test('side bursts cover stone faces and falling fragments stretch bounded, corre
       const clearance = emitted.subtract(Vector3.FromArray(rendered, nearest));
       assert.ok(distance > 1e-5 && distance < .1, 'the tracked point must remain outside and close to the visible stone surface');
       assert.ok(Vector3.Dot(clearance.normalize(), Vector3.FromArray(bentNormals, nearest)) > .999, 'clearance must follow the rendered morph normal rather than the fixed tile direction');
-      surfacePoints.set(particle.uniqueId, { point: Vector3.FromArray(rendered, nearest), distance });
+      const birth = Vector3.TransformCoordinates(Vector3.TransformCoordinates(emitted, mesh.computeWorldMatrix(true)), owner.computeWorldMatrix(true).clone().invert());
+      surfacePoints.set(particle.uniqueId, { point: Vector3.FromArray(rendered, nearest), distance, birth });
     }
     particles().forEach(p => { p.isReady = () => true; }); dust.update(2001);
     root.rotation.y = .7; root.position.y = -.8; root.scaling.setAll(.86); dust.update(2070);
     const renderedTrail = particle => {
-      const positions = particle.getVerticesData('position'), world = particle.computeWorldMatrix(true);
-      const xs = positions.filter((_, i) => i % 3 === 0), ys = positions.filter((_, i) => i % 3 === 1);
-      const midX = (Math.min(...xs) + Math.max(...xs)) / 2, midY = (Math.min(...ys) + Math.max(...ys)) / 2;
-      const head = Vector3.TransformCoordinates(new Vector3(midX, Math.min(...ys), 0), world);
-      const tail = Vector3.TransformCoordinates(new Vector3(midX, Math.max(...ys), 0), world);
-      const left = Vector3.TransformCoordinates(new Vector3(Math.min(...xs), midY, 0), world);
-      const right = Vector3.TransformCoordinates(new Vector3(Math.max(...xs), midY, 0), world);
-      return { head, tail, length: Vector3.Distance(head, tail), width: Vector3.Distance(left, right) };
+      const positions = particle.getVerticesData('position'), uv = particle.getVerticesData('uv'), colors = particle.getVerticesData('color'), world = particle.computeWorldMatrix(true);
+      const rows = new Map();
+      for (let i = 0; i < positions.length / 3; i++) {
+        const key = uv[i * 2 + 1]; if (!rows.has(key)) rows.set(key, []);
+        rows.get(key).push({ point: Vector3.TransformCoordinates(Vector3.FromArray(positions, i * 3), world), alpha: colors[i * 4 + 3] });
+      }
+      const ordered = [...rows.entries()].sort((a, b) => a[0] - b[0]).map(([, vertices]) => ({
+        center: vertices.reduce((sum, v) => sum.addInPlace(v.point), Vector3.Zero()).scale(1 / vertices.length),
+        width: Vector3.Distance(vertices[0].point, vertices.at(-1).point), alpha: vertices.reduce((sum, v) => sum + v.alpha, 0) / vertices.length,
+      }));
+      return { head: ordered[0].center, tail: ordered.at(-1).center, length: Vector3.Distance(ordered[0].center, ordered.at(-1).center),
+        headWidth: ordered[0].width, width: ordered.at(-1).width, headAlpha: ordered[0].alpha, tailAlpha: ordered.at(-1).alpha, rows: ordered };
     };
-    const earlyLengths = new Map();
+    const earlyTrails = new Map();
     for (const particle of particles()) {
       const expected = Vector3.TransformCoordinates(Vector3.FromArray(particle.metadata.emitterLocalPoint), mesh.computeWorldMatrix(true));
       const trail = renderedTrail(particle);
-      earlyLengths.set(particle.uniqueId, trail.length);
+      earlyTrails.set(particle.uniqueId, trail);
       assert.ok(Vector3.Distance(expected, trail.head) < 1e-5, 'the end of the actual rendered trail must meet the rotated, lowered emitter');
       const originalSurface = surfacePoints.get(particle.uniqueId), surfaceWorld = Vector3.TransformCoordinates(originalSurface.point, mesh.computeWorldMatrix(true));
       const visibleClearance = trail.head.subtract(surfaceWorld);
       assert.ok(Math.abs(visibleClearance.length() - originalSurface.distance * .86) < .008, 'rotation and shrink must preserve the small surface gap rather than erase it');
       assert.ok(Vector3.Dot(visibleClearance.normalize(), expected.subtract(surfaceWorld).normalize()) > .9, 'the surface gap must turn with the fragment');
       assert.equal(particle.metadata.dustOrigin, 'fragment'); assert.equal(particle.metadata.emitterId, mesh.uniqueId);
-      assert.ok(trail.length > trail.width * 3, 'falling dust must visibly stretch along the fall rather than stay a round puff');
+      assert.ok(trail.length > trail.width, 'falling dust must connect the source to the older cloud');
       assert.ok(trail.tail.y > trail.head.y + .3, 'the slower dust end must lag above the falling fragment');
     }
     root.position.y = -2; dust.update(2200);
-    assert.ok(particles().some(p => renderedTrail(p).length > earlyLengths.get(p.uniqueId) + .04), 'continued falling must lengthen the lagging trail');
+    assert.ok(particles().some(p => renderedTrail(p).length > earlyTrails.get(p.uniqueId).length + .5), 'continued falling must lengthen the trail without pulling its old gas down to a length cap');
     for (const particle of particles()) {
       const before = renderedTrail(particle), inverse = owner.computeWorldMatrix(true).clone().invert();
       const localHead = Vector3.TransformCoordinates(before.head, inverse), localTail = Vector3.TransformCoordinates(before.tail, inverse);
@@ -172,11 +177,21 @@ test('side bursts cover stone faces and falling fragments stretch bounded, corre
       const world = owner.computeWorldMatrix(true), after = renderedTrail(particle);
       assert.ok(Vector3.Distance(after.head, Vector3.TransformCoordinates(localHead, world)) < 1e-5);
       assert.ok(Vector3.Distance(after.tail, Vector3.TransformCoordinates(localTail, world)) < 1e-5, 'both ends of the 3D trail must turn with the board');
-      assert.ok(after.length < 2 && after.width < .3, 'a dust wisp cannot become an unbounded beam');
+      const oldGas = Vector3.TransformCoordinates(after.tail, world.clone().invert()), birth = surfacePoints.get(particle.uniqueId).birth;
+      assert.ok(Vector3.Distance(oldGas, birth) < .2, 'the old gas must remain near its birth point while the source falls farther away');
+      assert.ok(after.width > after.headWidth * 1.5 && after.width > earlyTrails.get(particle.uniqueId).width + .01, 'older gas must broaden with age and be wider than fresh dust');
+      assert.ok(after.tailAlpha <= after.headAlpha, 'upper old gas must never be more opaque than fresh dust');
+      assert.ok(after.rows.every(row => Number.isFinite(row.width) && row.width > 0 && row.alpha >= 0 && row.alpha <= 1));
     }
     root.position.y = -4; dust.update(2370);
     assert.ok(particles().length > 0, 'late fade checks must still observe live trails');
-    assert.ok(particles().every(p => p.visibility >= 0 && p.visibility <= 1 && renderedTrail(p).length < 2));
+    for (const particle of particles()) {
+      const trail = renderedTrail(particle), expected = Vector3.TransformCoordinates(Vector3.FromArray(particle.metadata.emitterLocalPoint), mesh.computeWorldMatrix(true));
+      assert.ok(Vector3.Distance(trail.head, expected) < 1e-5, 'the fresh lower end must remain attached even late in the lifetime');
+      assert.ok(trail.length > 3, 'a long fall must not force the upper old gas down to the former short cap');
+      assert.ok(trail.tailAlpha < trail.headAlpha && trail.tailAlpha < earlyTrails.get(particle.uniqueId).tailAlpha, 'older upper gas must fade before fresh dust after its expansion period');
+      assert.ok(particle.visibility >= 0 && particle.visibility <= 1);
+    }
     dust.update(50000); assert.equal(particles().length, 0);
     assert.deepEqual(Array.from(mesh.getVerticesData('position')), positions);
     assert.deepEqual(Array.from(mesh.getVerticesData('normal')), normals);
