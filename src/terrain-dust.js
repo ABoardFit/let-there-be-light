@@ -2,6 +2,7 @@ import { DynamicTexture } from '@babylonjs/core/Materials/Textures/dynamicTextur
 import { StandardMaterial } from '@babylonjs/core/Materials/standardMaterial.js';
 import { CreatePlane } from '@babylonjs/core/Meshes/Builders/planeBuilder.js';
 import { Mesh } from '@babylonjs/core/Meshes/mesh.js';
+import { Vector3 } from '@babylonjs/core/Maths/math.vector.js';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 
 const randomSource = seed => () => {
@@ -46,38 +47,103 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
   const clear = parent => {
     for (const particle of particles) if (!parent || particle.owner === parent) remove(particle);
   };
+  const spawn = (owner, stage, tileIndex, random, now, position, emitter = null) => {
+    const anchor = new TransformNode(`terrain-dust-anchor-${stage}`, scene); anchor.parent = owner;
+    const mesh = prototype.clone(`terrain-dust-${stage}`, anchor, true);
+    mesh.setEnabled(true); mesh.visibility = 0; mesh.isPickable = false;
+    mesh.metadata = { terrainDust: true, dustStage: stage, tileIndex,
+      dustOrigin: emitter ? (stage === 2 ? 'side' : 'fragment') : 'crack', emitterPart: emitter?.part,
+      emitterId: emitter?.mesh.uniqueId, emitterLocalPoint: emitter?.point.asArray() };
+    glow?.addExcludedMesh(mesh);
+    const size = (stage === 2 ? 0.20 : stage === 3 ? 0.16 : 0.18) + random() * 0.12;
+    anchor.position.copyFrom(position); mesh.scaling.set(size * 0.65, size * 0.65 * 0.55, 1);
+    mesh.computeWorldMatrix(true);
+    particles.add({ mesh, anchor, owner, ready: mesh.isReady(true), requestedAt: now,
+      x: position.x, y: position.y, z: position.z, size, stage, start: now + random() * 65,
+      duration: reducedMotion ? 300 : 430 + random() * 180,
+      dx: (random() - 0.5) * 0.10, dz: (random() - 0.5) * 0.10,
+      rise: reducedMotion ? 0.035 : 0.07 + random() * 0.08,
+      emitter: stage === 3 ? emitter : null, previous: position.clone(), velocity: Vector3.Zero(), previousTime: now,
+    });
+  };
+  const localPoint = (mesh, index) => {
+    const positions = mesh.getVerticesData('position'), point = Vector3.FromArray(positions, index * 3);
+    const manager = mesh.morphTargetManager;
+    for (let i = 0; manager && i < manager.numTargets; i++) {
+      const target = manager.getTarget(i), data = target.getPositions();
+      if (data && target.influence) point.addInPlace(Vector3.FromArray(data, index * 3).subtract(Vector3.FromArray(positions, index * 3)).scale(target.influence));
+    }
+    return point;
+  };
+  const inOwner = (mesh, point, inverseOwner) => Vector3.TransformCoordinates(
+    Vector3.TransformCoordinates(point, mesh.computeWorldMatrix(true)), inverseOwner);
   return {
     async warm() {
       prototype.computeWorldMatrix(true);
       while (!disposed && !prototype.isReady(true)) await new Promise(resolve => setTimeout(resolve, 16));
     },
-    emit(crack, stage, seed, now = performance.now()) {
+    emit(crack, stage, seed, now = performance.now(), { count: requestedCount } = {}) {
       if (disposed || crack.isDisposed()) return;
       clear(crack.parent);
       const positions = crack.getVerticesData('position'), random = randomSource(seed + stage * 997);
       if (!positions?.length) return;
-      const count = reducedMotion ? 5 : stage === 2 ? 16 : stage === 3 ? 10 : 11;
+      const count = requestedCount ?? (reducedMotion ? 5 : stage === 2 ? 16 : stage === 3 ? 10 : 11);
       for (let i = 0; i < count; i++) {
         const vertex = Math.floor(random() * (positions.length / 3)) * 3;
-        // Billboard matrices discard parent orientation. Keep the translated
-        // tile-local point in a separate anchor, with the billboard at its origin.
-        const anchor = new TransformNode(`terrain-dust-anchor-${stage}-${i}`, scene);
-        anchor.parent = crack.parent;
-        const mesh = prototype.clone(`terrain-dust-${stage}-${i}`, anchor, true);
-        mesh.setEnabled(true); mesh.visibility = 0; mesh.isPickable = false;
-        mesh.metadata = { terrainDust: true, dustStage: stage, tileIndex: crack.metadata.tileIndex };
-        glow?.addExcludedMesh(mesh);
-        const x = positions[vertex] * crack.scaling.x + crack.position.x;
-        const y = positions[vertex + 1] * crack.scaling.y + crack.position.y + 0.025;
-        const z = positions[vertex + 2] * crack.scaling.z + crack.position.z;
-        const size = (stage === 2 ? 0.20 : stage === 3 ? 0.16 : 0.18) + random() * 0.12;
-        anchor.position.set(x, y, z); mesh.scaling.set(size * 0.65, size * 0.65 * 0.55, 1);
-        mesh.computeWorldMatrix(true);
-        particles.add({ mesh, anchor, owner: crack.parent, ready: mesh.isReady(true), requestedAt: now,
-          x, y, z, size, stage, start: now + random() * 65,
-          duration: reducedMotion ? 300 : 430 + random() * 180,
-          dx: (random() - 0.5) * 0.10, dz: (random() - 0.5) * 0.10,
-          rise: reducedMotion ? 0.035 : 0.07 + random() * 0.08 });
+        const position = new Vector3(positions[vertex] * crack.scaling.x + crack.position.x,
+          positions[vertex + 1] * crack.scaling.y + crack.position.y + 0.025,
+          positions[vertex + 2] * crack.scaling.z + crack.position.z);
+        spawn(crack.parent, stage, crack.metadata.tileIndex, random, now, position);
+
+      }
+    },
+    emitFragments(fragments, stage, seed, owner, now = performance.now()) {
+      if (disposed || owner.isDisposed()) return;
+      const random = randomSource(seed + stage * 997), inverse = owner.computeWorldMatrix(true).clone().invert();
+      const candidates = [];
+      for (const fragment of fragments) {
+        const mesh = fragment.mesh;
+        if (mesh.isDisposed() || !mesh.isEnabled()) continue;
+        const indices = mesh.getIndices(), sub = mesh.subMeshes.find(sub => sub.materialIndex === 1 && sub.indexCount);
+        if (!sub) continue;
+        const stride = Math.max(3, Math.ceil(sub.indexCount / 64 / 3) * 3);
+        for (let i = sub.indexStart; i < sub.indexStart + sub.indexCount; i += stride) {
+          const index = indices[i], point = localPoint(mesh, index);
+          const position = inOwner(mesh, point, inverse);
+          if (stage === 2 && (position.y > 0.12 || position.y < -0.50)) continue;
+          candidates.push({ mesh, part: fragment.part, index, point, position });
+        }
+      }
+      if (!candidates.length) return;
+      const count = reducedMotion ? 4 : stage === 2 ? 10 : 8;
+      for (let i = 0; i < count; i++) {
+        let emitter;
+        if (stage === 2 || stage === 3) {
+          const axis = i % 4, direction = [[1, 0], [0, 1], [-1, 0], [0, -1]][axis];
+          const sorted = candidates.slice().sort((a, b) =>
+            (b.position.x - a.position.x) * direction[0] + (b.position.z - a.position.z) * direction[1]);
+          emitter = sorted[Math.floor(random() * Math.max(1, Math.floor(sorted.length * 0.10)))];
+        } else emitter = candidates[Math.floor(random() * candidates.length)];
+        let position = emitter.position.clone();
+        if (stage === 3) {
+          // Retain the surface clearance in emitter-local space, so every
+          // follow update rotates and scales it together with the falling clod.
+          const normals = emitter.mesh.getVerticesData('normal'), offset = emitter.index * 3;
+          const original = normals ? Vector3.FromArray(normals, offset) : new Vector3(emitter.point.x, 0, emitter.point.z).normalize();
+          const normal = original.clone();
+          const manager = emitter.mesh.morphTargetManager;
+          for (let j = 0; manager && j < manager.numTargets; j++) {
+            const target = manager.getTarget(j), values = target.getNormals();
+            if (values && target.influence) normal.addInPlace(Vector3.FromArray(values, offset).subtract(original).scale(target.influence));
+          }
+          const point = emitter.point.add(normal.normalize().scale(0.045));
+          emitter = { ...emitter, point };
+          position = inOwner(emitter.mesh, point, inverse);
+        } else {
+          const radius = Math.hypot(position.x, position.z) || 1;
+          position.x += position.x / radius * 0.018; position.z += position.z / radius * 0.018;
+        }
+        spawn(owner, stage, emitter.mesh.metadata.tileIndex, random, now, position, emitter);
       }
     },
     update(now) {
@@ -91,9 +157,22 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
         if (t >= 1 || particle.mesh.isDisposed() || particle.owner?.isDisposed()) { remove(particle); continue; }
         if (t < 0) continue;
         const spread = Math.sin(t * Math.PI / 2), size = particle.size * (0.65 + spread * 0.7);
-        particle.anchor.position.set(particle.x + particle.dx * spread, particle.y + particle.rise * spread - (particle.stage === 3 ? 0.22 * t * t : 0), particle.z + particle.dz * spread);
+        if (particle.emitter) {
+          const emitter = particle.emitter, dt = Math.max(0, now - particle.previousTime) / 1000;
+          const inverse = particle.owner.computeWorldMatrix(true).clone().invert();
+          const current = emitter.mesh.isDisposed() ? particle.previous.clone() : inOwner(emitter.mesh, emitter.point, inverse);
+          if (dt > 0) particle.velocity.copyFrom(current.subtract(particle.previous).scale(1 / dt));
+          if (t < 0.28) particle.anchor.position.copyFrom(current);
+          else {
+            particle.anchor.position.addInPlace(particle.velocity.scale(dt * 0.65));
+            particle.anchor.position.y -= dt * 0.12;
+          }
+          particle.anchor.position.x += particle.dx * dt;
+          particle.anchor.position.z += particle.dz * dt;
+          particle.previous.copyFrom(current); particle.previousTime = now;
+        } else particle.anchor.position.set(particle.x + particle.dx * spread, particle.y + particle.rise * spread, particle.z + particle.dz * spread);
         particle.mesh.scaling.set(size, size * (0.55 + 0.15 * t), 1);
-        particle.mesh.visibility = Math.sin(Math.PI * t) ** 1.4 * (reducedMotion ? 0.45 : particle.stage === 3 ? 0.70 : 0.85);
+        particle.mesh.visibility = Math.sin(Math.PI * t) ** 1.4 * (reducedMotion ? 0.45 : 0.85);
       }
     },
     clear,

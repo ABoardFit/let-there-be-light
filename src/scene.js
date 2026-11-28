@@ -1237,9 +1237,14 @@ export async function createWorld(canvas, { state, onTileClick, onHover, onViewS
         let dustStarted = false;
         await animate(420, (t) => {
           damage.splitRoof.update(ease(t));
-          if (!dustStarted && t >= 0.08) { terrainDust.emit(damage.crack, 2, damage.patternId ?? index); dustStarted = true; }
+          if (!dustStarted && t >= 0.08) {
+            terrainDust.emit(damage.crack, 2, damage.patternId ?? index, performance.now(), { count: reducedMotion ? 2 : 6 });
+            terrainDust.emitFragments(damage.fragments, 2, damage.patternId ?? index, tile.parent);
+            dustStarted = true;
+          }
         });
       } else {
+        terrainDust.clear(tile.parent);
         const family = damage.surface.family, parents = damage.fragments;
         const replaced = new Set(damage.secondaryFragments.map(f => f.parentPart));
         damage.fragments = damage.fallingFragments;
@@ -1248,10 +1253,9 @@ export async function createWorld(canvas, { state, onTileClick, onHover, onViewS
         damage.fragments.forEach(({ mesh }, part) => { mesh.metadata.collapseMotion = damage.motion[part]; });
         damage.releaseCrackedShell?.(); damage.crackedDepression = 0;
         damage.crack.setEnabled(false); sync(latestState); setFocus(null);
-        let handedOff = false, dustStarted = false;
+        let handedOff = false, dustPulse = 0;
         const starts = damage.fragments.map(({ root }) => ({ position: root.position.clone(), rotation: root.rotation.clone() }));
         await animate(1200, (t) => {
-          if (!dustStarted && t >= 0.08) { terrainDust.emit(damage.crack, 3, damage.patternId ?? index); dustStarted = true; }
           if (!handedOff && t >= .08) { parents.filter(f => replaced.has(f.part)).forEach(f => f.root.setEnabled(false)); damage.secondaryFragments.forEach(f => f.root.setEnabled(true)); handedOff = true; }
           damage.fragments.forEach(({ root, mesh }, i) => {
             const start = starts[i], motion = damage.motion[i];
@@ -1261,6 +1265,11 @@ export async function createWorld(canvas, { state, onTileClick, onHover, onViewS
             root.scaling.setAll(pose.scale);
             mesh.visibility = pose.fade; mesh.metadata.collapseContact = pose.contact;
           });
+          const pulses = [0.08, 0.24, 0.42];
+          while (dustPulse < pulses.length && t >= pulses[dustPulse]) {
+            terrainDust.emitFragments(damage.fragments, 3, (damage.patternId ?? index) + dustPulse * 701, tile.parent);
+            dustPulse++;
+          }
         });
         damage.dispose(); terrain.damage[index] = null;
       }
