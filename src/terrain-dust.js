@@ -39,6 +39,14 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
   // Warm the same translucent, non-uniformly scaled variant as live wisps.
   prototype.visibility = 0.5; prototype.scaling.set(0.20, 0.12, 1);
   prototype.isPickable = false; prototype.setEnabled(false); glow?.addExcludedMesh(prototype);
+  const sideMaterial = new StandardMaterial('terrain-cut-dust-material', scene);
+  sideMaterial.diffuseTexture = texture; sideMaterial.useAlphaFromDiffuseTexture = true;
+  sideMaterial.disableLighting = true; sideMaterial.emissiveColor.set(0.94, 0.80, 0.61);
+  sideMaterial.diffuseColor.set(0, 0, 0); sideMaterial.specularColor.set(0, 0, 0);
+  sideMaterial.transparencyMode = StandardMaterial.MATERIAL_ALPHABLEND;
+  sideMaterial.allowShaderHotSwapping = false;
+  const sidePrototype = prototype.clone('terrain-cut-dust-prototype', null, true);
+  sidePrototype.material = sideMaterial; sidePrototype.setEnabled(false); glow?.addExcludedMesh(sidePrototype);
   const trailTexture = new DynamicTexture('terrain-dust-strands', { width: 64, height: 128 }, scene, false);
   const trailContext = trailTexture.getContext(), trailPixels = trailContext.createImageData(64, 128);
   const cloudLobes = [[0.28, 0.18, 0.24, 0.13], [0.55, 0.13, 0.26, 0.14], [0.73, 0.29, 0.21, 0.16], [0.39, 0.34, 0.23, 0.16]];
@@ -99,19 +107,40 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
   const clear = parent => {
     for (const particle of particles) if (!parent || particle.owner === parent) remove(particle);
   };
-  const fractureBillow = (position, random) => {
-    const angle = Math.atan2(position.z, position.x) + (random() - 0.5) * 0.7;
+  const fractureBillow = (position, random, normal = null) => {
+    const direction = normal && Math.hypot(normal.x, normal.z) > 0.05 ? normal : position;
+    const angle = Math.atan2(direction.z, direction.x) + (random() - 0.5) * (normal ? 0.24 : 0.7);
     const drift = reducedMotion ? 0.10 : 0.28 + random() * 0.18;
-    return { duration: reducedMotion ? 350 + random() * 100 : 750 + random() * 200,
+    return { duration: normal ? (reducedMotion ? 300 + random() * 80 : 550 + random() * 200) : reducedMotion ? 350 + random() * 100 : 750 + random() * 200,
       dx: Math.cos(angle) * drift, dz: Math.sin(angle) * drift };
+  };
+  const spatialSamples = (candidates, count, start) => {
+    const selected = [], used = new Set(), regions = new Set();
+    for (let i = 0; i < Math.min(count, candidates.length); i++) {
+      let next = start % candidates.length, best = -1;
+      if (selected.length) for (let j = 0; j < candidates.length; j++) {
+        if (used.has(j)) continue;
+        const candidate = candidates[j];
+        const distance = Math.min(...selected.map(other => Vector3.DistanceSquared(candidate.position, other.position)));
+        const score = distance * (regions.has(candidate.cutId ?? candidate.part) ? 1 : 1.35);
+        if (score > best) { best = score; next = j; }
+      }
+      used.add(next); regions.add(candidates[next].cutId ?? candidates[next].part); selected.push(candidates[next]);
+    }
+    return selected;
   };
   const spawn = (owner, stage, tileIndex, random, now, position, emitter = null, billow = null) => {
     const anchor = new TransformNode(`terrain-dust-anchor-${stage}`, scene); anchor.parent = owner;
-    const mesh = (stage === 3 && emitter ? trailPrototype : prototype).clone(`terrain-dust-${stage}`, anchor, true);
+    const source = stage === 3 && emitter ? trailPrototype : stage === 2 && emitter?.outlet === 'side' ? sidePrototype : prototype;
+    const mesh = source.clone(`terrain-dust-${stage}`, anchor, true);
     mesh.setEnabled(true); mesh.visibility = 0; mesh.isPickable = false;
     mesh.metadata = { terrainDust: true, dustStage: stage, tileIndex,
       dustOrigin: billow && stage === 3 ? 'diffusion' : emitter ? (stage === 2 ? 'side' : 'fragment') : 'crack', emitterPart: emitter?.part,
       dustBillow: Boolean(billow), sourceRibbon: billow?.sourceRibbon,
+      emitterVertexIndex: emitter?.index, sourceMaterialIndex: emitter?.materialIndex, sourceTriangle: emitter?.triangle,
+      emitterLocalNormal: emitter?.normal?.asArray(), cutId: emitter?.cutId,
+      dustOutlet: emitter?.outlet, dustOutletEdge: emitter?.edge, emitterVentDirection: emitter?.vent?.asArray(),
+      emitterNormalClearance: emitter?.normalClearance, emitterVentClearance: emitter?.ventClearance,
       emitterId: emitter?.mesh.uniqueId, emitterLocalPoint: emitter?.point.asArray() };
     glow?.addExcludedMesh(mesh);
     const size = billow ? 0.55 + random() * 0.15 : (stage === 2 ? 0.20 : stage === 3 ? 0.16 : 0.18) + random() * 0.12;
@@ -159,9 +188,18 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
   };
   const inOwner = (mesh, point, inverseOwner) => Vector3.TransformCoordinates(
     Vector3.TransformCoordinates(point, mesh.computeWorldMatrix(true)), inverseOwner);
+  const cutNormal = (mesh, index) => {
+    const normals = mesh.getVerticesData('normal'), original = Vector3.FromArray(normals, index * 3), normal = original.clone();
+    const manager = mesh.morphTargetManager;
+    for (let i = 0; manager && i < manager.numTargets; i++) {
+      const target = manager.getTarget(i), values = target.getNormals();
+      if (values && target.influence) normal.addInPlace(Vector3.FromArray(values, index * 3).subtract(original).scale(target.influence));
+    }
+    return normal.normalize();
+  };
   return {
     async warm() {
-      for (const mesh of [prototype, trailPrototype]) {
+      for (const mesh of [prototype, sidePrototype, trailPrototype]) {
         mesh.computeWorldMatrix(true);
         while (!disposed && !mesh.isReady(true)) await new Promise(resolve => setTimeout(resolve, 16));
       }
@@ -172,8 +210,16 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
       const positions = crack.getVerticesData('position'), random = randomSource(seed + stage * 997);
       if (!positions?.length) return;
       const count = requestedCount ?? (reducedMotion ? 5 : stage === 2 ? 16 : stage === 3 ? 10 : 11);
+      let crackSites;
+      if (stage === 2) {
+        const candidates = [];
+        const stride = Math.max(1, Math.ceil(positions.length / 3 / 128));
+        for (let vertex = 0; vertex < positions.length; vertex += stride * 3) candidates.push({ vertex, position: Vector3.FromArray(positions, vertex) });
+        crackSites = spatialSamples(candidates, count, Math.floor(random() * candidates.length));
+      }
       for (let i = 0; i < count; i++) {
-        const vertex = Math.floor(random() * (positions.length / 3)) * 3;
+        if (crackSites && i >= crackSites.length) break;
+        const vertex = crackSites ? crackSites[i].vertex : Math.floor(random() * (positions.length / 3)) * 3;
         const position = new Vector3(positions[vertex] * crack.scaling.x + crack.position.x,
           positions[vertex + 1] * crack.scaling.y + crack.position.y + (stage === 2 ? 0.10 : 0.025),
           positions[vertex + 2] * crack.scaling.z + crack.position.z);
@@ -182,9 +228,87 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
 
       }
     },
-    emitFragments(fragments, stage, seed, owner, now = performance.now()) {
+    emitFragments(fragments, stage, seed, owner, now = performance.now(), { count: requestedCount, pulse = 0 } = {}) {
       if (disposed || owner.isDisposed()) return;
       const random = randomSource(seed + stage * 997), inverse = owner.computeWorldMatrix(true).clone().invert();
+      if (stage === 2) {
+        const cuts = [], regions = new Map(), boundary = [Infinity, -Infinity, Infinity, -Infinity];
+        for (const fragment of fragments) {
+          const mesh = fragment.mesh;
+          if (mesh.isDisposed() || !mesh.isEnabled()) continue;
+          const sub = mesh.subMeshes.find(sub => sub.materialIndex === 2 && sub.indexCount), indices = mesh.getIndices();
+          if (!sub || !mesh.getVerticesData('normal')) continue;
+          const toOwner = mesh.computeWorldMatrix(true).multiply(inverse);
+          const outer = mesh.subMeshes.find(sub => sub.materialIndex === 1 && sub.indexCount);
+          if (outer) {
+            const step = Math.max(3, Math.ceil(outer.indexCount / 64 / 3) * 3);
+            for (let i = outer.indexStart; i < outer.indexStart + outer.indexCount; i += step) {
+              const p = Vector3.TransformCoordinates(localPoint(mesh, indices[i]), toOwner);
+              boundary[0] = Math.min(boundary[0], p.x); boundary[1] = Math.max(boundary[1], p.x);
+              boundary[2] = Math.min(boundary[2], p.z); boundary[3] = Math.max(boundary[3], p.z);
+            }
+          }
+          const originalPositions = mesh.getVerticesData('position');
+          const surfaces = mesh.metadata.cutSurfaces?.length ? mesh.metadata.cutSurfaces : [sub];
+          for (const surface of surfaces) {
+            const regionId = surface.id ?? `part-${fragment.part}`;
+            if (!regions.has(regionId)) regions.set(regionId, { radius: 0, active: false });
+            const region = regions.get(regionId);
+            const stride = Math.max(3, Math.ceil(surface.indexCount / 64 / 3) * 3);
+            for (let i = surface.indexStart + (pulse % 2) * 3; i < surface.indexStart + surface.indexCount; i += stride) {
+              const index = indices[i], point = localPoint(mesh, index), normal = cutNormal(mesh, index);
+              const moving = !mesh.morphTargetManager || Vector3.DistanceSquared(point, Vector3.FromArray(originalPositions, index * 3)) >= 1e-7;
+              const position = Vector3.TransformCoordinates(point, toOwner);
+              const outward = Vector3.TransformCoordinates(point.add(normal), toOwner).subtract(position).normalize();
+              if (position.y < -0.60 || position.y > 0.65) continue;
+              const radius = Math.max(Math.abs(position.x), Math.abs(position.z));
+              if (position.y < 0.18) region.radius = Math.max(region.radius, radius);
+              region.active ||= moving;
+              cuts.push({ mesh, part: fragment.part, index, point, normal, position, outward, radius, moving, regionId, toOwner,
+                materialIndex: 2, triangle: i / 3, cutId: surface.id });
+            }
+          }
+        }
+        if (!cuts.length) return;
+        const count = requestedCount ?? (reducedMotion ? 4 : 8);
+        // Emit at the outlets of opened cuts, rather than buried faces inside
+        // the block. The still lower lip can emit when its opposing lip moves.
+        const sides = cuts.filter(c => {
+          if (!regions.get(c.regionId).active || c.position.y >= 0.18) return false;
+          const ratios = [c.position.x / boundary[1], c.position.z / boundary[3], c.position.x / boundary[0], c.position.z / boundary[2]];
+          c.edge = ratios.indexOf(Math.max(...ratios));
+          return ratios[c.edge] >= 0.88;
+        });
+        const tops = cuts.filter(c => c.moving && c.position.y >= 0.10);
+        const selected = [], sideBudget = Math.min(count, pulse === 0 ? 8 : 6);
+        // Every broken outer edge gets a lower and an upper outlet when possible,
+        // rather than spending most samples on widely separated back corners.
+        for (const targetY of [-0.36, 0.04]) for (const edge of [0, 1, 2, 3]) {
+          if (selected.length >= sideBudget) break;
+          const choices = sides.filter(c => c.edge === edge && !selected.some(s => Vector3.DistanceSquared(s.position, c.position) < 0.0064));
+          choices.sort((a, b) => {
+            const score = c => Math.abs(c.position.y - targetY) + 0.12 * Math.abs(edge % 2 ? c.position.x : c.position.z);
+            return score(a) - score(b);
+          });
+          if (choices.length) selected.push({ ...choices[0], outlet: 'side' });
+        }
+        const unusedTops = tops.filter(c => !selected.some(s => s.mesh === c.mesh && s.index === c.index));
+        selected.push(...spatialSamples(unusedTops, count - selected.length, Math.floor(random() * Math.max(1, unusedTops.length))).map(c => ({ ...c, outlet: 'top' })));
+        for (const emitter of selected) {
+          const radial = emitter.outlet === 'side' ? [new Vector3(1, 0, 0), new Vector3(0, 0, 1), new Vector3(-1, 0, 0), new Vector3(0, 0, -1)][emitter.edge]
+            : new Vector3(emitter.position.x, 0, emitter.position.z).normalize();
+          const vent = radial.subtract(emitter.outward.scale(Vector3.Dot(radial, emitter.outward)));
+          vent.y = 0; if (vent.lengthSquared() < 1e-5) vent.copyFrom(radial); vent.normalize();
+          if (Vector3.Dot(vent, radial) < 0.35) vent.copyFrom(radial);
+          emitter.vent = vent;
+          emitter.normalClearance = 0.025; emitter.ventClearance = 0.08;
+          const position = Vector3.TransformCoordinates(emitter.point.add(emitter.normal.scale(emitter.normalClearance)), emitter.toOwner)
+            .add(vent.scale(emitter.ventClearance));
+          spawn(owner, stage, emitter.mesh.metadata.tileIndex, random, now, position, emitter,
+            fractureBillow(position, random, vent));
+        }
+        return;
+      }
       const candidates = [];
       for (const fragment of fragments) {
         const mesh = fragment.mesh;
@@ -373,12 +497,13 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
         } else {
           particle.anchor.position.set(particle.x + particle.dx * spread, particle.y + particle.rise * spread, particle.z + particle.dz * spread);
           const puffSize = particle.billow ? particle.size * (0.65 + spread * 1.15) : size;
-          particle.mesh.scaling.set(puffSize, puffSize * (0.55 + 0.15 * t), 1);
+          const sideOutlet = particle.stage === 2 && particle.mesh.metadata.dustOutlet === 'side';
+          particle.mesh.scaling.set(puffSize, puffSize * ((sideOutlet ? 0.85 : 0.55) + 0.15 * t), 1);
         }
         particle.mesh.visibility = particle.ribbonPositions
           ? smooth((now - particle.start) / 100) * (reducedMotion ? 0.22 : 0.36)
-          : Math.sin(Math.PI * t) ** (particle.billow ? 0.7 : 1.4) * (particle.billow
-            ? (particle.stage === 2 ? (reducedMotion ? 0.23 : 0.45) : reducedMotion ? 0.18 : 0.42)
+          : (particle.stage === 2 && particle.billow ? smooth((now - particle.start) / 70) * (1 - t) ** 0.7 : Math.sin(Math.PI * t) ** (particle.billow ? 0.7 : 1.4)) * (particle.billow
+            ? (particle.stage === 2 ? (reducedMotion ? 0.23 : particle.mesh.metadata.dustOutlet === 'side' ? 0.52 : 0.45) : reducedMotion ? 0.18 : 0.42)
             : reducedMotion ? 0.45 : 0.85);
       }
     },
@@ -387,6 +512,7 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
       if (disposed) return;
       disposed = true; clear(); glow?.removeExcludedMesh(prototype);
       prototype.dispose(false, false); material.dispose(false, false); texture.dispose();
+      glow?.removeExcludedMesh(sidePrototype); sidePrototype.dispose(false, false); sideMaterial.dispose(false, false);
       glow?.removeExcludedMesh(trailPrototype); trailPrototype.dispose(false, false); trailMaterial.dispose(false, false); trailTexture.dispose();
     },
   };

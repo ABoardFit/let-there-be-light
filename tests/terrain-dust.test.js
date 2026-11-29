@@ -181,7 +181,7 @@ test('falling stone stays connected until fading out, then its dust disperses fr
     const positions = [], normals = [], indices = [];
     for (const [axis, sign] of [[0, 1], [2, 1], [0, -1], [2, -1]]) {
       const start = positions.length / 3;
-      for (const y of [-.45, -.2, .05]) for (const horizontal of [-.4, 0, .4]) {
+      for (const y of [-.45, -.2, .05]) for (const horizontal of [-.5, 0, .5]) {
         positions.push(axis === 0 ? sign * .5 : horizontal, y, axis === 2 ? sign * .5 : horizontal);
         normals.push(axis === 0 ? sign : 0, 0, axis === 2 ? sign : 0);
       }
@@ -189,33 +189,76 @@ test('falling stone stays connected until fading out, then its dust disperses fr
         const a = start + y * 3 + x; indices.push(a, a + 1, a + 3, a + 1, a + 4, a + 3);
       }
     }
+    const outerVertexCount = positions.length / 3, outerIndexCount = indices.length, cutSurfaces = [];
+    // Cross-shaped internal cuts are material 2, distinct from the four outer
+    // material-1 walls. Dust must reach these exposed fracture branches too.
+    for (const [axis, sign] of [[0, 1], [2, 1], [0, -1], [2, -1]]) {
+      const start = positions.length / 3, indexStart = indices.length;
+      for (const y of [-.45, -.2, .05]) for (const horizontal of [-.5, 0, .5]) {
+        positions.push(axis === 0 ? 0 : horizontal, y, axis === 2 ? 0 : horizontal);
+        normals.push(axis === 0 ? sign : 0, 0, axis === 2 ? sign : 0);
+      }
+      for (let y = 0; y < 2; y++) for (let x = 0; x < 2; x++) {
+        const a = start + y * 3 + x; indices.push(a, a + 1, a + 3, a + 1, a + 4, a + 3);
+      }
+      cutSurfaces.push({ id: axis === 0 ? 0 : 1, indexStart, indexCount: indices.length - indexStart });
+    }
+    const sealedStart = positions.length / 3, sealedIndexStart = indices.length;
+    positions.push(-.5, -.55, -.5, .5, -.55, -.5, -.5, -.55, .5, .5, -.55, .5);
+    normals.push(0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0);
+    indices.push(sealedStart, sealedStart + 1, sealedStart + 2, sealedStart + 1, sealedStart + 3, sealedStart + 2);
+    cutSurfaces.push({ id: 99, indexStart: sealedIndexStart, indexCount: 6 });
+    mesh.metadata.cutSurfaces = cutSurfaces;
     mesh.setVerticesData('position', positions); mesh.setVerticesData('normal', normals); mesh.setIndices(indices); mesh.releaseSubMeshes();
-    new SubMesh(1, 0, positions.length / 3, 0, indices.length, mesh);
+    new SubMesh(1, 0, outerVertexCount, 0, outerIndexCount, mesh);
+    new SubMesh(2, outerVertexCount, positions.length / 3 - outerVertexCount, outerIndexCount, indices.length - outerIndexCount, mesh);
     const target = new MorphTarget('supported', 1, scene), manager = new MorphTargetManager(scene);
-    const rendered = positions.map((v, i) => i % 3 === 1 ? v + .03 : v);
+    const rendered = positions.map((v, i) => i % 3 === 1 && v > -.3 ? v + .03 : v);
     const bentNormals = [];
     for (let i = 0; i < normals.length; i += 3) bentNormals.push(...new Vector3(normals[i], .2, normals[i + 2]).normalize().asArray());
     target.setPositions(rendered); target.setNormals(bentNormals); manager.addTarget(target); mesh.morphTargetManager = manager;
     const fragment = { part: 9, mesh }, dust = createTerrainDust(scene);
     const particles = () => scene.meshes.filter(m => m.metadata?.terrainDust && (m.metadata.dustStage !== 3 || !m.metadata.dustBillow));
     dust.emitFragments([fragment], 2, 3, owner, 1000);
-    const sides = particles(), directions = new Set();
+    const sides = particles(), branches = new Set(), cutIds = new Set();
     assert.ok(sides.length > 0);
     for (const side of sides) {
       const point = side.metadata.emitterLocalPoint;
       assert.equal(side.metadata.dustOrigin, 'side'); assert.equal(side.metadata.emitterPart, 9);
-      assert.ok(rendered.some((_, i) => i % 3 === 0 && Math.hypot(rendered[i] - point[0], rendered[i + 1] - point[1], rendered[i + 2] - point[2]) < 1e-8), 'emitters must use actual morphed surface vertices, not a fixed top plane');
-      directions.add(Math.abs(point[0]) > Math.abs(point[2]) ? `x${Math.sign(point[0])}` : `z${Math.sign(point[2])}`);
-      assert.ok(point[1] < .12);
+      const vertex = side.metadata.emitterVertexIndex;
+      assert.equal(side.metadata.sourceMaterialIndex, 2, 'partial-fracture side dust must come from exposed cuts, not intact outer walls');
+      assert.ok(vertex >= outerVertexCount && indices.slice(outerIndexCount).includes(vertex));
+      const surfaceRange = cutSurfaces.find(cut => side.metadata.sourceTriangle * 3 >= cut.indexStart && side.metadata.sourceTriangle * 3 < cut.indexStart + cut.indexCount);
+      assert.ok(surfaceRange); assert.equal(side.metadata.cutId, surfaceRange.id); cutIds.add(side.metadata.cutId);
+      assert.ok(Vector3.Distance(Vector3.FromArray(point), Vector3.FromArray(rendered, vertex * 3)) < 1e-8,
+        'emitters must use actual morphed cut vertices, not invented seam positions');
+      const normal = Vector3.FromArray(bentNormals, vertex * 3), declared = Vector3.FromArray(side.metadata.emitterLocalNormal);
+      assert.ok(Vector3.Dot(normal, declared) > .999, 'cut clearance must use the actual morphed face normal');
+      const surface = Vector3.TransformCoordinates(Vector3.TransformCoordinates(Vector3.FromArray(point), mesh.computeWorldMatrix(true)), owner.computeWorldMatrix(true).clone().invert());
+      const clearance = side.parent.position.subtract(surface), vent = Vector3.FromArray(side.metadata.emitterVentDirection);
+      assert.ok(clearance.length() >= .04 && clearance.length() < .20 && Vector3.Dot(clearance, normal) > .015,
+        'dust must retain a small clearance from the real cut face');
+      assert.ok(Math.abs(Vector3.Dot(vent, normal)) < .25 && Vector3.Dot(clearance, vent) > .05,
+        'the visible plume must escape along the cut toward its mouth, not push through the intact neighboring clod');
+      const radial = new Vector3(surface.x, 0, surface.z).normalize();
+      assert.ok(Vector3.Dot(vent, radial) > .4 && Math.hypot(surface.x, surface.z) > .3,
+        'side outlet samples must reach the perimeter end of the actual cut');
+      branches.add(`${Math.round(point[0] * 5)},${Math.round(point[2] * 5)}`);
     }
-    assert.deepEqual([...directions].sort(), ['x-1', 'x1', 'z-1', 'z1']);
+    assert.ok(branches.size >= 3, 'cut emissions must cover several spatial fracture branches rather than one cluster');
+    assert.equal(cutIds.size, 2, 'the two independent cut surfaces must both emit dust');
+    assert.ok(!cutIds.has(99), 'an entirely sealed base cut must not emit merely because it reaches the perimeter');
+    assert.ok(sides.some(side => {
+      const vertex = side.metadata.emitterVertexIndex;
+      return Vector3.DistanceSquared(Vector3.FromArray(rendered, vertex * 3), Vector3.FromArray(positions, vertex * 3)) < 1e-7;
+    }), 'the fixed lower lip of an opened cut must still be able to vent dust');
     const sideBirths = new Map(sides.map(side => [side.uniqueId, { position: side.parent.position.clone(), width: side.scaling.x }]));
     sides.forEach(side => { side.isReady = () => true; }); dust.update(1001); dust.update(1300);
     for (const side of sides) {
       const birth = sideBirths.get(side.uniqueId), position = side.parent.position;
       assert.ok(side.metadata.dustBillow && side.metadata.dustOrigin === 'side' && !side.metadata.dustTrail);
       assert.ok(side.scaling.x > .4 && side.scaling.x > birth.width * 1.3, 'every side must release a broad expanding puff');
-      assert.ok(Math.hypot(position.x, position.z) > Math.hypot(birth.position.x, birth.position.z) + .08,
+      assert.ok(Math.hypot(position.x - birth.position.x, position.z - birth.position.z) > .08,
         'side puffs must move away from the fractured face rather than stay stuck to it');
     }
     dust.clear(owner); assert.equal(particles().length, 0);

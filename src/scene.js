@@ -1236,13 +1236,16 @@ export async function createWorld(canvas, { state, onTileClick, onHover, onViewS
         if (!await prepareBakedSplit(terrain, index, damage)) return false;
         damage.fragments.forEach(({ root }) => root.setEnabled(true));
         damage.releaseCrackedShell?.(); damage.crack.setEnabled(false);
-        let dustStarted = false;
+        let dustPulse = 0;
         await animate(420, (t) => {
           damage.splitRoof.update(ease(t));
-          if (!dustStarted && t >= 0.08) {
-            terrainDust.emit(damage.crack, 2, damage.patternId ?? index, performance.now(), { count: reducedMotion ? 2 : 6 });
-            terrainDust.emitFragments(damage.fragments, 2, damage.patternId ?? index, tile.parent);
-            dustStarted = true;
+          const pulses = [0.24, 0.62];
+          while (dustPulse < pulses.length && t >= pulses[dustPulse]) {
+            const now = performance.now();
+            if (dustPulse === 0) terrainDust.emit(damage.crack, 2, damage.patternId ?? index, now, { count: reducedMotion ? 2 : 4 });
+            terrainDust.emitFragments(damage.fragments, 2, (damage.patternId ?? index) + dustPulse * 701, tile.parent, now,
+              { count: reducedMotion ? 4 : 8, pulse: dustPulse });
+            dustPulse++;
           }
         });
       } else {
