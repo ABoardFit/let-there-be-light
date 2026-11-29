@@ -99,12 +99,18 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
   const clear = parent => {
     for (const particle of particles) if (!parent || particle.owner === parent) remove(particle);
   };
+  const fractureBillow = (position, random) => {
+    const angle = Math.atan2(position.z, position.x) + (random() - 0.5) * 0.7;
+    const drift = reducedMotion ? 0.10 : 0.28 + random() * 0.18;
+    return { duration: reducedMotion ? 350 + random() * 100 : 750 + random() * 200,
+      dx: Math.cos(angle) * drift, dz: Math.sin(angle) * drift };
+  };
   const spawn = (owner, stage, tileIndex, random, now, position, emitter = null, billow = null) => {
     const anchor = new TransformNode(`terrain-dust-anchor-${stage}`, scene); anchor.parent = owner;
     const mesh = (stage === 3 && emitter ? trailPrototype : prototype).clone(`terrain-dust-${stage}`, anchor, true);
     mesh.setEnabled(true); mesh.visibility = 0; mesh.isPickable = false;
     mesh.metadata = { terrainDust: true, dustStage: stage, tileIndex,
-      dustOrigin: billow ? 'diffusion' : emitter ? (stage === 2 ? 'side' : 'fragment') : 'crack', emitterPart: emitter?.part,
+      dustOrigin: billow && stage === 3 ? 'diffusion' : emitter ? (stage === 2 ? 'side' : 'fragment') : 'crack', emitterPart: emitter?.part,
       dustBillow: Boolean(billow), sourceRibbon: billow?.sourceRibbon,
       emitterId: emitter?.mesh.uniqueId, emitterLocalPoint: emitter?.point.asArray() };
     glow?.addExcludedMesh(mesh);
@@ -118,7 +124,7 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
       start: now + (billow ? 0 : random() * (stage === 3 && reducedMotion ? 15 : 65)),
       duration: billow?.duration ?? (stage === 3 && emitter ? (reducedMotion ? 1000 + random() * 150 : 2100 + random() * 350) : reducedMotion ? 300 : 430 + random() * 180),
       dx: billow?.dx ?? (random() - 0.5) * 0.10, dz: billow?.dz ?? (random() - 0.5) * 0.10,
-      rise: billow ? (reducedMotion ? 0.025 : 0.10) : reducedMotion ? 0.035 : 0.07 + random() * 0.08,
+      rise: billow ? (stage === 2 ? (reducedMotion ? 0.06 : 0.30) : reducedMotion ? 0.025 : 0.10) : reducedMotion ? 0.035 : 0.07 + random() * 0.08,
       phase: stage === 3 && emitter ? random() * Math.PI * 2 : 0,
       billow, billowGate: 0,
       emitter: stage === 3 ? emitter : null, previous: position.clone(), previousTime: now, velocity: Vector3.Zero(),
@@ -169,9 +175,10 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
       for (let i = 0; i < count; i++) {
         const vertex = Math.floor(random() * (positions.length / 3)) * 3;
         const position = new Vector3(positions[vertex] * crack.scaling.x + crack.position.x,
-          positions[vertex + 1] * crack.scaling.y + crack.position.y + 0.025,
+          positions[vertex + 1] * crack.scaling.y + crack.position.y + (stage === 2 ? 0.10 : 0.025),
           positions[vertex + 2] * crack.scaling.z + crack.position.z);
-        spawn(crack.parent, stage, crack.metadata.tileIndex, random, now, position);
+        spawn(crack.parent, stage, crack.metadata.tileIndex, random, now, position, null,
+          stage === 2 ? fractureBillow(position, random) : null);
 
       }
     },
@@ -219,9 +226,11 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
           position = inOwner(emitter.mesh, point, inverse);
         } else {
           const radius = Math.hypot(position.x, position.z) || 1;
-          position.x += position.x / radius * 0.018; position.z += position.z / radius * 0.018;
+          const clearance = stage === 2 ? 0.07 : 0.018;
+          position.x += position.x / radius * clearance; position.z += position.z / radius * clearance;
         }
-        spawn(owner, stage, emitter.mesh.metadata.tileIndex, random, now, position, emitter);
+        spawn(owner, stage, emitter.mesh.metadata.tileIndex, random, now, position, emitter,
+          stage === 2 ? fractureBillow(position, random) : null);
       }
     },
     release(owner, now = performance.now()) {
@@ -368,7 +377,9 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
         }
         particle.mesh.visibility = particle.ribbonPositions
           ? smooth((now - particle.start) / 100) * (reducedMotion ? 0.22 : 0.36)
-          : Math.sin(Math.PI * t) ** (particle.billow ? 0.7 : 1.4) * (particle.billow ? (reducedMotion ? 0.18 : 0.42) : reducedMotion ? 0.45 : 0.85);
+          : Math.sin(Math.PI * t) ** (particle.billow ? 0.7 : 1.4) * (particle.billow
+            ? (particle.stage === 2 ? (reducedMotion ? 0.23 : 0.45) : reducedMotion ? 0.18 : 0.42)
+            : reducedMotion ? 0.45 : 0.85);
       }
     },
     clear,

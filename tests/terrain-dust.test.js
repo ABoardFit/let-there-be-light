@@ -44,6 +44,7 @@ for (const reducedMotion of [false, true]) test(`dust bursts share resources, fo
       first.parent.rotation.y = 0;
       gpuReady = false;
       dust.emit(first, stage, cycle, now); dust.emit(second, stage, cycle + 1, now);
+      const births = new Map(particles().map(mesh => [mesh.uniqueId, { position: mesh.parent.position.clone(), width: mesh.scaling.x }]));
       particles().forEach(mesh => { mesh.isReady = () => gpuReady; }); dust.update(now + 100);
       assert.ok(particles().every(m => m.visibility === 0), 'an unprepared replacement cannot become visible');
       gpuReady = true; dust.update(now + 150); dust.update(now + 250);
@@ -54,6 +55,13 @@ for (const reducedMotion of [false, true]) test(`dust bursts share resources, fo
       assert.equal(new Set(active.map(m => m.geometry)).size, 1, 'bursts reuse their plane geometry');
       assert.equal(new Set(active.map(m => m.material)).size, 1, 'bursts reuse their material');
       assert.equal(scene.geometries.length, baseline.geometry); assert.equal(scene.materials.length, baseline.materials); assert.equal(scene.textures.length, baseline.textures);
+      if (stage === 2) for (const mesh of active) {
+        const birth = births.get(mesh.uniqueId), position = mesh.parent.position;
+        assert.ok(mesh.metadata.dustBillow && mesh.metadata.dustOrigin === 'crack' && !mesh.metadata.dustTrail);
+        assert.ok(mesh.scaling.x > .4 && mesh.scaling.x > birth.width * 1.3, 'partial-fracture dust must open into broad puffs');
+        assert.ok(Math.hypot(position.x, position.z) > Math.hypot(birth.position.x, birth.position.z) + .05,
+          'partial-fracture puffs must spread away from the tile center, including reduced motion');
+      }
       const particle = active.find(m => m.metadata.tileIndex === 2);
       assert.ok(particle.isDescendantOf(first.parent));
       particle.computeWorldMatrix(true);
@@ -189,7 +197,7 @@ test('falling stone stays connected until fading out, then its dust disperses fr
     for (let i = 0; i < normals.length; i += 3) bentNormals.push(...new Vector3(normals[i], .2, normals[i + 2]).normalize().asArray());
     target.setPositions(rendered); target.setNormals(bentNormals); manager.addTarget(target); mesh.morphTargetManager = manager;
     const fragment = { part: 9, mesh }, dust = createTerrainDust(scene);
-    const particles = () => scene.meshes.filter(m => m.metadata?.terrainDust && !m.metadata.dustBillow);
+    const particles = () => scene.meshes.filter(m => m.metadata?.terrainDust && (m.metadata.dustStage !== 3 || !m.metadata.dustBillow));
     dust.emitFragments([fragment], 2, 3, owner, 1000);
     const sides = particles(), directions = new Set();
     assert.ok(sides.length > 0);
@@ -201,6 +209,15 @@ test('falling stone stays connected until fading out, then its dust disperses fr
       assert.ok(point[1] < .12);
     }
     assert.deepEqual([...directions].sort(), ['x-1', 'x1', 'z-1', 'z1']);
+    const sideBirths = new Map(sides.map(side => [side.uniqueId, { position: side.parent.position.clone(), width: side.scaling.x }]));
+    sides.forEach(side => { side.isReady = () => true; }); dust.update(1001); dust.update(1300);
+    for (const side of sides) {
+      const birth = sideBirths.get(side.uniqueId), position = side.parent.position;
+      assert.ok(side.metadata.dustBillow && side.metadata.dustOrigin === 'side' && !side.metadata.dustTrail);
+      assert.ok(side.scaling.x > .4 && side.scaling.x > birth.width * 1.3, 'every side must release a broad expanding puff');
+      assert.ok(Math.hypot(position.x, position.z) > Math.hypot(birth.position.x, birth.position.z) + .08,
+        'side puffs must move away from the fractured face rather than stay stuck to it');
+    }
     dust.clear(owner); assert.equal(particles().length, 0);
     dust.emitFragments([fragment], 3, 7, owner, 2000);
     const surfacePoints = new Map();
