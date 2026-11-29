@@ -42,6 +42,7 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
   const trailTexture = new DynamicTexture('terrain-dust-strands', { width: 64, height: 128 }, scene, false);
   const trailContext = trailTexture.getContext(), trailPixels = trailContext.createImageData(64, 128);
   const cloudLobes = [[0.28, 0.18, 0.24, 0.13], [0.55, 0.13, 0.26, 0.14], [0.73, 0.29, 0.21, 0.16], [0.39, 0.34, 0.23, 0.16]];
+  const stemLobes = [[0.30, 0.53, 0.24, 0.05], [0.66, 0.66, 0.27, 0.055], [0.35, 0.80, 0.23, 0.05], [0.60, 0.93, 0.25, 0.045]];
   const smooth = value => { const t = Math.max(0, Math.min(1, value)); return t * t * (3 - 2 * t); };
   for (let y = 0; y < 128; y++) for (let x = 0; x < 64; x++) {
     const t = y / 127, across = x / 63;
@@ -50,13 +51,16 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
     const body = Math.exp(-2 * ((across - center) / width) ** 2);
     const fringe = Math.exp(-2 * ((across - center - 0.14 * Math.sin(t * 8)) / (width * 1.8)) ** 2) * 0.3;
     const taper = smooth(t / 0.06) * smooth((1 - t) / 0.08);
-    const broken = 0.45 + 0.55 * Math.sin(t * 23 + 1) ** 2;
     let cloud = 0;
     for (const [cx, cy, rx, ry] of cloudLobes) cloud += Math.exp(-2 * (((across - cx) / rx) ** 2 + ((t - cy) / ry) ** 2));
+    let stemCloud = 0;
+    for (const [cx, cy, rx, ry] of stemLobes) stemCloud += Math.exp(-2 * (((across - cx) / rx) ** 2 + ((t - cy) / ry) ** 2));
     const upper = 1 - smooth((t - 0.32) / 0.23);
     const edgeFade = smooth(t / 0.045) * smooth(across / 0.08) * smooth((1 - across) / 0.08);
     const core = Math.min(225, cloud * 155) * upper * edgeFade;
-    const stem = Math.min(205, (body + fringe) * 185) * taper * broken * (1 - upper * 0.8);
+    // Short offset billows leave air between them. A very faint connector is
+    // enough to read the trail without stretching a solid rope down the fall.
+    const stem = Math.min(205, stemCloud * 205 + (body + fringe) * 18) * taper * (1 - upper * 0.8);
     const billow = 0.68 + Math.sin(across * 17 + t * 21) * Math.sin(across * 9 - t * 33) * 0.24;
     trailPixels.data.set([255, 255, 255, Math.max(core, stem) * billow], (y * 64 + x) * 4);
   }
@@ -86,6 +90,7 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
   trailPrototype.isPickable = false; trailPrototype.visibility = 0.5;
   trailPrototype.setEnabled(false); glow?.addExcludedMesh(trailPrototype);
   const particles = new Set(); let disposed = false;
+  const billowGates = [0.24, 0.40, 0.58], billowDepths = [0.05, 0.32, 0.70];
   const remove = particle => {
     particles.delete(particle); glow?.removeExcludedMesh(particle.mesh);
     particle.mesh.dispose(false, false);
@@ -94,25 +99,28 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
   const clear = parent => {
     for (const particle of particles) if (!parent || particle.owner === parent) remove(particle);
   };
-  const spawn = (owner, stage, tileIndex, random, now, position, emitter = null) => {
+  const spawn = (owner, stage, tileIndex, random, now, position, emitter = null, billow = null) => {
     const anchor = new TransformNode(`terrain-dust-anchor-${stage}`, scene); anchor.parent = owner;
     const mesh = (stage === 3 && emitter ? trailPrototype : prototype).clone(`terrain-dust-${stage}`, anchor, true);
     mesh.setEnabled(true); mesh.visibility = 0; mesh.isPickable = false;
     mesh.metadata = { terrainDust: true, dustStage: stage, tileIndex,
-      dustOrigin: emitter ? (stage === 2 ? 'side' : 'fragment') : 'crack', emitterPart: emitter?.part,
+      dustOrigin: billow ? 'diffusion' : emitter ? (stage === 2 ? 'side' : 'fragment') : 'crack', emitterPart: emitter?.part,
+      dustBillow: Boolean(billow), sourceRibbon: billow?.sourceRibbon,
       emitterId: emitter?.mesh.uniqueId, emitterLocalPoint: emitter?.point.asArray() };
     glow?.addExcludedMesh(mesh);
-    const size = (stage === 2 ? 0.20 : stage === 3 ? 0.16 : 0.18) + random() * 0.12;
+    const size = billow ? 0.55 + random() * 0.15 : (stage === 2 ? 0.20 : stage === 3 ? 0.16 : 0.18) + random() * 0.12;
     anchor.position.copyFrom(position);
     if (stage === 3 && emitter) { mesh.makeGeometryUnique(); mesh.scaling.setAll(1); }
     else mesh.scaling.set(size * 0.65, size * 0.65 * 0.55, 1);
     mesh.computeWorldMatrix(true);
     particles.add({ mesh, anchor, owner, ready: mesh.isReady(true), requestedAt: now,
       x: position.x, y: stage === 3 && emitter ? Math.max(0.50, position.y) : position.y, z: position.z, size, stage,
-      start: now + random() * (stage === 3 && reducedMotion ? 15 : 65),
-      duration: stage === 3 && emitter ? (reducedMotion ? 1400 + random() * 250 : 4200 + random() * 500) : reducedMotion ? 300 : 430 + random() * 180,
-      dx: (random() - 0.5) * 0.10, dz: (random() - 0.5) * 0.10,
-      rise: reducedMotion ? 0.035 : 0.07 + random() * 0.08,
+      start: now + (billow ? 0 : random() * (stage === 3 && reducedMotion ? 15 : 65)),
+      duration: billow?.duration ?? (stage === 3 && emitter ? (reducedMotion ? 1000 + random() * 150 : 2100 + random() * 350) : reducedMotion ? 300 : 430 + random() * 180),
+      dx: billow?.dx ?? (random() - 0.5) * 0.10, dz: billow?.dz ?? (random() - 0.5) * 0.10,
+      rise: billow ? (reducedMotion ? 0.025 : 0.10) : reducedMotion ? 0.035 : 0.07 + random() * 0.08,
+      phase: stage === 3 && emitter ? random() * Math.PI * 2 : 0,
+      billow, billowGate: 0,
       emitter: stage === 3 ? emitter : null, previous: position.clone(), previousTime: now, velocity: Vector3.Zero(),
       ribbonPositions: stage === 3 && emitter ? new Float32Array(rp) : null,
       ribbonColors: stage === 3 && emitter ? new Float32Array(rc) : null,
@@ -224,7 +232,7 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
         if (!particle.ready) {
           if (particle.mesh.isDisposed() || particle.owner?.isDisposed() || now - particle.requestedAt > 2000) { remove(particle); continue; }
           if (!particle.mesh.isReady(true)) continue;
-          particle.ready = true; particle.start = Math.max(particle.start, now);
+          particle.ready = true; if (!particle.billow) particle.start = Math.max(particle.start, now);
         }
         const t = (now - particle.start) / particle.duration;
         if (t >= 1 || particle.mesh.isDisposed() || particle.owner?.isDisposed()) { remove(particle); continue; }
@@ -254,6 +262,22 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
             particle.y + (reducedMotion ? 0.035 : 0.14) * spread, particle.z + particle.dz * t * 0.4);
           const direction = tail.subtract(head), distance = direction.length();
           const length = Math.max(0.02, distance);
+          // Release short, world-sized billows once at three points along the
+          // advancing front. They keep their birth height and move sideways;
+          // their round shape is never stretched by the falling fragment.
+          while (particle.billowGate < billowGates.length && t >= billowGates[particle.billowGate]) {
+            const gate = particle.billowGate++;
+            const started = particle.start + billowGates[gate] * particle.duration;
+            const billowRandom = randomSource(Math.floor(particle.phase * 1000000) + gate * 997);
+            const duration = reducedMotion ? 220 + billowRandom() * 80 : 500 + billowRandom() * 120;
+            if (now - started >= duration) continue;
+            const depth = gate === 0 ? Math.min(billowDepths[gate], 0.12 / length) : billowDepths[gate];
+            const position = tail.subtract(direction.scale(depth));
+            const angle = particle.phase + gate * 1.9;
+            const drift = reducedMotion ? 0.12 : 0.35 + billowRandom() * 0.25;
+            spawn(particle.owner, 3, particle.mesh.metadata.tileIndex, billowRandom, started, position, null,
+              { duration, dx: Math.cos(angle) * drift, dz: Math.sin(angle) * drift, sourceRibbon: particle.mesh.uniqueId });
+          }
           const along = distance > 0.001 ? direction.scale(1 / distance) : new Vector3(0, 1, 0);
           const middle = head.add(tail).scale(0.5);
           const camera = scene.activeCamera;
@@ -283,12 +307,24 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
             const alongDistance = height < 0.5 ? height * 2 * (length - capLength) : length - (1 - height) * 2 * capLength;
             const depth = 1 - alongDistance / length;
             const dispersion = Math.max(0, Math.min(1, (t - (0.10 + depth * 0.46)) / 0.40));
-            const opening = smooth(rowAge / (reducedMotion ? 400 : 1150));
+            const opening = smooth(rowAge / (reducedMotion ? 280 : 650));
             const cap = smooth((height - 0.45) / 0.35);
             const bloom = smooth(dispersion / 0.75);
+            const mixing = smooth(rowAge / (reducedMotion ? 180 : 450));
             const width = baseWidth * (0.65 + (1.1 + cap * (reducedMotion ? 1.5 : 4.0)) * opening +
-              dispersion * (0.45 + cap * 2.5) + (1 - cap) * (reducedMotion ? 2.0 : 4.2) * bloom);
-            const bend = Math.sin(height * 8 + particle.dx * 80 + rowAge * 0.0006) * width * 0.13 * Math.sin(height * Math.PI);
+              dispersion * (0.45 + cap * 2.5) + (1 - cap) * ((reducedMotion ? 0.7 : 1.8) * mixing + (reducedMotion ? 2.0 : 4.2) * bloom));
+            // Independent eddies carry different sections sideways and in depth.
+            // Pin the ends so fresh dust still touches the fragment and the old
+            // cloud remains at board height instead of moving as a rigid rope.
+            const seconds = rowAge / 1000, phase = particle.phase;
+            const envelope = Math.sqrt(Math.max(0, Math.sin(height * Math.PI)));
+            const turbulence = Math.max(mixing * 0.75, smooth((dispersion + 0.12) / 0.70)) * envelope * (reducedMotion ? 0.20 : 0.75);
+            const eddyX = Math.sin(depth * 9.3 + phase + seconds * 1.8) * 0.55 +
+              Math.sin(depth * 23.7 + phase * 1.7 - seconds * 1.1) * 0.30 + Math.sin(depth * 51.1 - phase + seconds * 2.3) * 0.15;
+            const eddyZ = Math.sin(depth * 13.1 + phase * 1.3 - seconds * 1.4) * 0.60 +
+              Math.sin(depth * 31.7 - phase * 0.7 + seconds * 0.9) * 0.40;
+            const bend = (eddyX * 0.7 + Math.sin(phase) * 0.3) * (0.4 + width) * turbulence;
+            const depthDrift = eddyZ * width * turbulence * 0.65;
             let alphaSum = 0;
             widths.push(width); dispersions.push(dispersion);
             for (let column = 0; column < ribbonColumns; column++) {
@@ -298,15 +334,20 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
               // Erode the fringe first, then open uneven holes in the interior.
               // This is spatial breakup, independent of the overall visibility.
               const threshold = 0.12 + 0.14 * (1 - edge) + noise * 0.14;
-              const alpha = 1 - smooth((dispersion - threshold) / 0.54);
+              const tearNoise = 0.5 + Math.sin(depth * 31 + across * 17 + phase + seconds * 1.3) * 0.25 +
+                Math.sin(depth * 67 - across * 29 - phase * 1.4 - seconds * 0.8) * 0.25;
+              const tears = smooth((dispersion - 0.08) / 0.35) * smooth((tearNoise - 0.35) / 0.40);
+              const alpha = (1 - smooth((dispersion - threshold) / 0.54)) * (1 - tears * 0.94);
               const id = row * ribbonColumns + column;
               const curl = Math.sin(height * 22 + across * 9 + particle.dx * 90 + rowAge * 0.001) *
                 Math.sin(across * Math.PI * 2) * Math.sin(height * Math.PI) * width * dispersion * 0.1;
               particle.ribbonPositions[id * 3] = bend + (across - 0.5) * width + curl;
               particle.ribbonPositions[id * 3 + 1] = alongDistance - length * 0.5;
+              particle.ribbonPositions[id * 3 + 2] = depthDrift + Math.sin(across * Math.PI) *
+                Math.sin(depth * 19 - across * 8 + phase + seconds) * width * turbulence * 0.18;
               let viewFade = 1;
               if (projection) {
-                Vector3.TransformCoordinatesFromFloatsToRef(particle.ribbonPositions[id * 3], particle.ribbonPositions[id * 3 + 1], 0, projection, projected);
+                Vector3.TransformCoordinatesFromFloatsToRef(particle.ribbonPositions[id * 3], particle.ribbonPositions[id * 3 + 1], particle.ribbonPositions[id * 3 + 2], projection, projected);
                 // Dust can extend below the play area's viewport. Let it thin
                 // before that edge instead of revealing the rectangular crop.
                 viewFade = smooth((projected.y + 1) / 0.22);
@@ -322,11 +363,12 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
             trailWidth: widths.at(-1), trailWidths: widths, trailAlphas: alphas, trailDispersions: dispersions });
         } else {
           particle.anchor.position.set(particle.x + particle.dx * spread, particle.y + particle.rise * spread, particle.z + particle.dz * spread);
-          particle.mesh.scaling.set(size, size * (0.55 + 0.15 * t), 1);
+          const puffSize = particle.billow ? particle.size * (0.65 + spread * 1.15) : size;
+          particle.mesh.scaling.set(puffSize, puffSize * (0.55 + 0.15 * t), 1);
         }
         particle.mesh.visibility = particle.ribbonPositions
           ? smooth((now - particle.start) / 100) * (reducedMotion ? 0.22 : 0.36)
-          : Math.sin(Math.PI * t) ** 1.4 * (reducedMotion ? 0.45 : 0.85);
+          : Math.sin(Math.PI * t) ** (particle.billow ? 0.7 : 1.4) * (particle.billow ? (reducedMotion ? 0.18 : 0.42) : reducedMotion ? 0.45 : 0.85);
       }
     },
     clear,

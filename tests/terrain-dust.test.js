@@ -92,14 +92,27 @@ test('the dissolving front travels from the upper cloud down the stem, widening 
     source.setVerticesData('position', [-.3, -.45, .5, .3, -.45, .5, -.3, .05, .5, .3, .05, .5]);
     source.setVerticesData('normal', [0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1]);
     source.setIndices([0, 1, 2, 1, 3, 2]); source.releaseSubMeshes(); new SubMesh(1, 0, 4, 0, 6, source);
-    const dust = createTerrainDust(scene), particles = () => scene.meshes.filter(m => m.metadata?.terrainDust);
+    const dust = createTerrainDust(scene), effects = () => scene.meshes.filter(m => m.metadata?.terrainDust);
+    const particles = () => effects().filter(m => !m.metadata.dustBillow), billowsSeen = new Map();
     dust.emitFragments([{ mesh: source, part: 0 }], 3, 91, owner, 1000);
     particles().forEach(p => { p.isReady = () => true; });
     const histories = new Map(particles().map(p => [p.uniqueId, { upper: [], middle: [], lower: [] }]));
-    for (let now = 1020; now <= 6400; now += 40) {
+    const sharedPuff = scene.getMeshByName('terrain-dust-prototype');
+    const initialResources = { textures: scene.textures.length, materials: scene.materials.length, geometries: scene.geometries.length };
+    for (let now = 1020; now <= 4200; now += 40) {
       if (now <= 2200) source.position.y = -6 * ((now - 1000) / 1200) ** 2;
       if (now === 2200) { dust.release(owner, now); source.dispose(); }
-      dust.update(now);
+      effects().forEach(p => { p.isReady = () => true; }); dust.update(now);
+      assert.ok(effects().length <= histories.size * 4, 'one ribbon may produce at most three short-lived billows');
+      assert.equal(scene.textures.length, initialResources.textures); assert.equal(scene.materials.length, initialResources.materials);
+      assert.ok(scene.geometries.length <= initialResources.geometries, 'world-sized billows must reuse the existing puff geometry');
+      for (const puff of effects().filter(p => p.metadata.dustBillow)) {
+        assert.equal(puff.geometry, sharedPuff.geometry); assert.equal(puff.material, sharedPuff.material); assert.equal(puff.isPickable, false);
+        const position = puff.parent.position.clone();
+        if (!billowsSeen.has(puff.uniqueId)) billowsSeen.set(puff.uniqueId, { source: puff.metadata.sourceRibbon, birth: position, latest: position });
+        else billowsSeen.get(puff.uniqueId).latest = position;
+      }
+      if (now >= 3620) assert.equal(effects().length, 0, 'short world-sized billows must not extend the faster dust lifetime');
       for (const particle of particles()) {
         const positions = particle.getVerticesData('position'), colors = particle.getVerticesData('color'), uv = particle.getVerticesData('uv');
         const levels = [...new Set(Array.from(uv).filter((_, i) => i % 2 === 1))].sort((a, b) => a - b);
@@ -108,15 +121,22 @@ test('the dissolving front travels from the upper cloud down the stem, widening 
           for (let i = 0; i < uv.length / 2; i++) if (uv[i * 2 + 1] === level) ids.push(i);
           const width = Vector3.Distance(Vector3.FromArray(positions, ids[0] * 3), Vector3.FromArray(positions, ids.at(-1) * 3));
           const alpha = ids.reduce((sum, i) => sum + colors[i * 4 + 3], 0) / ids.length;
-          histories.get(particle.uniqueId)[label].push({ now, alpha, width });
+          const center = ids.reduce((sum, i) => sum.addInPlace(Vector3.FromArray(positions, i * 3)), Vector3.Zero()).scale(1 / ids.length);
+          histories.get(particle.uniqueId)[label].push({ now, alpha, width, lateral: Math.hypot(center.x, center.z) });
         }
       }
+    }
+    assert.equal(billowsSeen.size, histories.size * 3, 'each ribbon must emit its three billows once, without repeating gates each frame');
+    for (const ribbon of histories.keys()) assert.equal([...billowsSeen.values()].filter(p => p.source === ribbon).length, 3);
+    for (const puff of billowsSeen.values()) {
+      assert.ok(Math.hypot(puff.latest.x - puff.birth.x, puff.latest.z - puff.birth.z) > .05, 'billows must visibly disperse sideways');
+      assert.ok(puff.latest.y >= puff.birth.y && puff.latest.y - puff.birth.y < .15, 'released billows must hover near their birth height instead of falling with the source');
     }
     for (const history of histories.values()) {
       const crossing = label => history[label].find(frame => frame.alpha < .25);
       const upper = crossing('upper'), middle = crossing('middle'), lower = crossing('lower');
       assert.ok(upper && middle && lower, 'all sections must visibly dissolve before the whole particle is removed');
-      assert.ok(upper.now + 120 < middle.now && middle.now + 120 < lower.now,
+      assert.ok(upper.now + 80 < middle.now && middle.now + 80 < lower.now,
         'the opacity front must reach the upper cloud, then the middle stem, then the lower residue at distinct times');
       for (const label of ['upper', 'middle', 'lower']) {
         const first = history[label].find(frame => frame.alpha < .8), last = crossing(label);
@@ -126,6 +146,14 @@ test('the dissolving front travels from the upper cloud down the stem, widening 
         assert.ok(first && last && last.width > first.width * minimumGrowth,
           `${label} section must keep spreading while its density dissolves rather than fade at a fixed width`);
       }
+      const middleBefore = history.middle.filter(frame => frame.now < 1500 && frame.alpha > .95);
+      const middleDissolving = history.middle.filter(frame => frame.alpha < .8 && frame.alpha > .15);
+      const earlyBend = Math.max(0, ...middleBefore.map(frame => frame.lateral));
+      const lateBend = Math.max(0, ...middleDissolving.map(frame => frame.lateral));
+      assert.ok(lateBend > .04 && lateBend > earlyBend * 1.5,
+        'the actual stem centerline must bend and spread laterally as it dissolves, not remain a straight widening strip');
+      assert.ok(history.lower.at(-1).now - 1000 < 2600,
+        'the faster dust effect must finish within 2.6 seconds of each emission');
     }
     assert.equal(particles().length, 0); dust.dispose(); owner.dispose();
     assert.equal(scene.meshes.length, 0); assert.equal(scene.geometries.length, 0); assert.equal(scene.textures.length, 0);
@@ -161,7 +189,7 @@ test('falling stone stays connected until fading out, then its dust disperses fr
     for (let i = 0; i < normals.length; i += 3) bentNormals.push(...new Vector3(normals[i], .2, normals[i + 2]).normalize().asArray());
     target.setPositions(rendered); target.setNormals(bentNormals); manager.addTarget(target); mesh.morphTargetManager = manager;
     const fragment = { part: 9, mesh }, dust = createTerrainDust(scene);
-    const particles = () => scene.meshes.filter(m => m.metadata?.terrainDust);
+    const particles = () => scene.meshes.filter(m => m.metadata?.terrainDust && !m.metadata.dustBillow);
     dust.emitFragments([fragment], 2, 3, owner, 1000);
     const sides = particles(), directions = new Set();
     assert.ok(sides.length > 0);
@@ -242,11 +270,11 @@ test('falling stone stays connected until fading out, then its dust disperses fr
     // A later pulse starts far below the board. Its main cloud must still open
     // beside the neighboring tiles, rather than anchoring a second cap below.
     root.position.y = -3;
-    dust.emitFragments([fragment], 3, 23, owner, 2600);
-    particles().forEach(p => { p.isReady = () => true; }); dust.update(2670);
+    dust.emitFragments([fragment], 3, 23, owner, 2300);
+    particles().forEach(p => { p.isReady = () => true; }); dust.update(2370);
     // Keep a late, partially transparent fragment connected rather than making
     // its dust stop near the tile after a short fixed following interval.
-    mesh.visibility = .15; root.position.y = -5; dust.update(3100);
+    mesh.visibility = .15; root.position.y = -5; dust.update(2500);
     assert.ok(particles().every(p => !p.metadata.dustReleased));
     const cloudHeights = new Map();
     for (const particle of particles()) {
@@ -263,7 +291,7 @@ test('falling stone stays connected until fading out, then its dust disperses fr
       assert.ok(cloudHeight > .05 && cloudHeight < .7 && broadRows.every(row => row.center.y > -.35 && row.center.y < .8),
         'broad upper cloud rows must remain near the neighboring block height even for a late pulse and a long fall');
     }
-    root.position.y = -9; dust.update(3150);
+    root.position.y = -9; dust.update(2550);
     for (const particle of particles()) {
       const trail = renderedTrail(particle), widest = Math.max(...trail.rows.map(row => row.width));
       const broadRows = trail.rows.slice(1, -1).filter(row => row.width > widest * .7 && row.alpha > .05);
@@ -279,17 +307,17 @@ test('falling stone stays connected until fading out, then its dust disperses fr
     root.position.y = -5.4;
     const finalHeads = new Map(particles().map(p => [p.uniqueId,
       Vector3.TransformCoordinates(Vector3.FromArray(p.metadata.emitterLocalPoint), mesh.computeWorldMatrix(true))]));
-    dust.release(owner, 3200); mesh.morphTargetManager = null; manager.dispose(); mesh.dispose(); root.dispose();
+    dust.release(owner, 2600); mesh.morphTargetManager = null; manager.dispose(); mesh.dispose(); root.dispose();
     const forbiddenRead = () => { throw new Error('disposed emitter was accessed'); };
     mesh.computeWorldMatrix = forbiddenRead; mesh.getVerticesData = forbiddenRead;
-    dust.update(3200);
+    dust.update(2600);
     const released = new Map(particles().map(p => [p.uniqueId, renderedTrail(p)]));
     assert.ok(particles().every(p => p.metadata.dustReleased));
     for (const particle of particles()) {
       assert.ok(Vector3.Distance(renderedTrail(particle).head, finalHeads.get(particle.uniqueId)) < 1e-5,
         'residual dust must start where the block actually disappeared');
     }
-    dust.update(4200);
+    dust.update(3300);
     assert.ok(particles().some(p => p.visibility > .02), 'the cloud must survive source disposal and fade over seconds');
     for (const particle of particles()) {
       const trail = renderedTrail(particle), previous = released.get(particle.uniqueId);
@@ -305,7 +333,7 @@ test('falling stone stays connected until fading out, then its dust disperses fr
       assert.ok(changedProfiles.length > 0, 'edge/patch density must change spatially, not just multiply every vertex by one fade value');
       assert.ok(trail.rows.every(row => Number.isFinite(row.width) && row.width > 0 && row.columnAlphas.every(a => a >= 0 && a <= 1)));
     }
-    dust.update(7500); assert.equal(particles().length, 0);
+    dust.update(5500); assert.equal(particles().length, 0);
     dust.dispose(); owner.dispose();
     assert.equal(scene.meshes.length, 0); assert.equal(scene.geometries.length, 0); assert.equal(scene.transformNodes.length, 0); assert.equal(scene.textures.length, 0);
   } finally { scene.dispose(); engine.dispose(); }
