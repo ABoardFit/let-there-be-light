@@ -276,16 +276,18 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
           const capLength = Math.min(reducedMotion ? 0.38 : 0.55, length * 0.55);
           for (let row = 0; row < ribbonRows; row++) {
             const height = row / (ribbonRows - 1);
-            // Lower rows were emitted later. Expansion and breakup travel down
-            // the column instead of fading every part of a fixed cone together.
+            // Fresh lower gas remains narrow until the dispersion front reaches
+            // it. Use physical depth because the cap occupies compressed rows.
             const birthOffset = feedingTime * (1 - height);
             const rowAge = Math.max(0, age - birthOffset);
-            const lifetime = Math.max(1, particle.duration - birthOffset);
-            const dispersion = Math.min(1, rowAge / lifetime);
+            const alongDistance = height < 0.5 ? height * 2 * (length - capLength) : length - (1 - height) * 2 * capLength;
+            const depth = 1 - alongDistance / length;
+            const dispersion = Math.max(0, Math.min(1, (t - (0.10 + depth * 0.46)) / 0.40));
             const opening = smooth(rowAge / (reducedMotion ? 400 : 1150));
             const cap = smooth((height - 0.45) / 0.35);
-            const width = baseWidth * (0.65 + (1.1 + cap * (reducedMotion ? 1.5 : 4.0)) * opening + dispersion * (0.45 + cap * 1.2));
-            const alongDistance = height < 0.5 ? height * 2 * (length - capLength) : length - (1 - height) * 2 * capLength;
+            const bloom = smooth(dispersion / 0.75);
+            const width = baseWidth * (0.65 + (1.1 + cap * (reducedMotion ? 1.5 : 4.0)) * opening +
+              dispersion * (0.45 + cap * 2.5) + (1 - cap) * (reducedMotion ? 2.0 : 4.2) * bloom);
             const bend = Math.sin(height * 8 + particle.dx * 80 + rowAge * 0.0006) * width * 0.13 * Math.sin(height * Math.PI);
             let alphaSum = 0;
             widths.push(width); dispersions.push(dispersion);

@@ -81,6 +81,57 @@ for (const reducedMotion of [false, true]) test(`dust bursts share resources, fo
   } finally { scene.dispose(); engine.dispose(); }
 });
 
+test('the dissolving front travels from the upper cloud down the stem, widening each section while it fades', () => {
+  const engine = new NullEngine(), scene = new Scene(engine);
+  engine.createCanvas = (width, height) => ({ width, height, getContext: () => ({
+    createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }), putImageData() {},
+  }) });
+  try {
+    const owner = new TransformNode('tile', scene), source = new Mesh('falling-source', scene);
+    source.parent = owner; source.material = scene.defaultMaterial; source.metadata = { tileIndex: 4 };
+    source.setVerticesData('position', [-.3, -.45, .5, .3, -.45, .5, -.3, .05, .5, .3, .05, .5]);
+    source.setVerticesData('normal', [0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1]);
+    source.setIndices([0, 1, 2, 1, 3, 2]); source.releaseSubMeshes(); new SubMesh(1, 0, 4, 0, 6, source);
+    const dust = createTerrainDust(scene), particles = () => scene.meshes.filter(m => m.metadata?.terrainDust);
+    dust.emitFragments([{ mesh: source, part: 0 }], 3, 91, owner, 1000);
+    particles().forEach(p => { p.isReady = () => true; });
+    const histories = new Map(particles().map(p => [p.uniqueId, { upper: [], middle: [], lower: [] }]));
+    for (let now = 1020; now <= 6400; now += 40) {
+      if (now <= 2200) source.position.y = -6 * ((now - 1000) / 1200) ** 2;
+      if (now === 2200) { dust.release(owner, now); source.dispose(); }
+      dust.update(now);
+      for (const particle of particles()) {
+        const positions = particle.getVerticesData('position'), colors = particle.getVerticesData('color'), uv = particle.getVerticesData('uv');
+        const levels = [...new Set(Array.from(uv).filter((_, i) => i % 2 === 1))].sort((a, b) => a - b);
+        for (const [label, target] of [['upper', .9], ['middle', .25], ['lower', 0]]) {
+          const level = levels.reduce((best, v) => Math.abs(v - target) < Math.abs(best - target) ? v : best), ids = [];
+          for (let i = 0; i < uv.length / 2; i++) if (uv[i * 2 + 1] === level) ids.push(i);
+          const width = Vector3.Distance(Vector3.FromArray(positions, ids[0] * 3), Vector3.FromArray(positions, ids.at(-1) * 3));
+          const alpha = ids.reduce((sum, i) => sum + colors[i * 4 + 3], 0) / ids.length;
+          histories.get(particle.uniqueId)[label].push({ now, alpha, width });
+        }
+      }
+    }
+    for (const history of histories.values()) {
+      const crossing = label => history[label].find(frame => frame.alpha < .25);
+      const upper = crossing('upper'), middle = crossing('middle'), lower = crossing('lower');
+      assert.ok(upper && middle && lower, 'all sections must visibly dissolve before the whole particle is removed');
+      assert.ok(upper.now + 120 < middle.now && middle.now + 120 < lower.now,
+        'the opacity front must reach the upper cloud, then the middle stem, then the lower residue at distinct times');
+      for (const label of ['upper', 'middle', 'lower']) {
+        const first = history[label].find(frame => frame.alpha < .8), last = crossing(label);
+        // The cap has already opened; the fresh stem needs a larger, clearly
+        // visible expansion when the dissolving front finally reaches it.
+        const minimumGrowth = label === 'upper' ? 1.05 : 1.2;
+        assert.ok(first && last && last.width > first.width * minimumGrowth,
+          `${label} section must keep spreading while its density dissolves rather than fade at a fixed width`);
+      }
+    }
+    assert.equal(particles().length, 0); dust.dispose(); owner.dispose();
+    assert.equal(scene.meshes.length, 0); assert.equal(scene.geometries.length, 0); assert.equal(scene.textures.length, 0);
+  } finally { scene.dispose(); engine.dispose(); }
+});
+
 test('falling stone stays connected until fading out, then its dust disperses from the edges and survives source disposal', () => {
   const engine = new NullEngine(), scene = new Scene(engine);
   engine.createCanvas = (width, height) => ({ width, height, getContext: () => ({
