@@ -182,21 +182,43 @@ test('falling stone stays connected until fading out, then its dust disperses fr
       assert.ok(Vector3.Distance(after.head, Vector3.TransformCoordinates(localHead, world)) < 1e-5);
       assert.ok(Vector3.Distance(after.tail, Vector3.TransformCoordinates(localTail, world)) < 1e-5, 'both ends of the 3D trail must turn with the board');
       const oldGas = Vector3.TransformCoordinates(after.tail, world.clone().invert()), birth = surfacePoints.get(particle.uniqueId).birth;
-      assert.ok(Vector3.Distance(oldGas, birth) < .2, 'the old gas must remain near its birth point while the source falls farther away');
+      assert.ok(Math.hypot(oldGas.x - birth.x, oldGas.z - birth.z) < .2 && oldGas.y > .24 && oldGas.y < .8,
+        'the old cloud must stay over its original tile near the neighboring ground height');
       assert.ok(after.width > after.headWidth && after.width > earlyTrails.get(particle.uniqueId).width, 'older gas must begin broadening before fresh dust');
       assert.ok(after.tailAlpha <= after.headAlpha, 'upper old gas must never be more opaque than fresh dust');
       assert.ok(after.rows.every(row => Number.isFinite(row.width) && row.width > 0 && row.alpha >= 0 && row.alpha <= 1));
     }
+    // A later pulse starts far below the board. Its main cloud must still open
+    // beside the neighboring tiles, rather than anchoring a second cap below.
+    root.position.y = -3;
+    dust.emitFragments([fragment], 3, 23, owner, 2600);
+    particles().forEach(p => { p.isReady = () => true; }); dust.update(2670);
     // Keep a late, partially transparent fragment connected rather than making
     // its dust stop near the tile after a short fixed following interval.
     mesh.visibility = .15; root.position.y = -5; dust.update(3100);
     assert.ok(particles().every(p => !p.metadata.dustReleased));
+    const cloudHeights = new Map();
     for (const particle of particles()) {
       const trail = renderedTrail(particle);
       const expected = Vector3.TransformCoordinates(Vector3.FromArray(particle.metadata.emitterLocalPoint), mesh.computeWorldMatrix(true));
       assert.ok(Vector3.Distance(trail.head, expected) < 1e-5, 'late dust must still meet the fading fragment');
       assert.ok(trail.length > 4, 'the old upper cloud and falling lower end must form one long trail');
       assert.ok(trail.width > trail.headWidth * 1.5, 'the developed upper cloud must be visibly broader than the fresh lower stem');
+      const widest = Math.max(...trail.rows.map(row => row.width));
+      const broadRows = trail.rows.slice(1, -1).filter(row => row.width > widest * .7 && row.alpha > .05);
+      assert.ok(broadRows.length >= 3, 'the board-height cloud must have visible area rather than a single anchored tip');
+      const cloudHeight = broadRows.reduce((sum, row) => sum + row.center.y, 0) / broadRows.length;
+      cloudHeights.set(particle.uniqueId, cloudHeight);
+      assert.ok(cloudHeight > .05 && cloudHeight < .7 && broadRows.every(row => row.center.y > -.35 && row.center.y < .8),
+        'broad upper cloud rows must remain near the neighboring block height even for a late pulse and a long fall');
+    }
+    root.position.y = -9; dust.update(3150);
+    for (const particle of particles()) {
+      const trail = renderedTrail(particle), widest = Math.max(...trail.rows.map(row => row.width));
+      const broadRows = trail.rows.slice(1, -1).filter(row => row.width > widest * .7 && row.alpha > .05);
+      const cloudHeight = broadRows.reduce((sum, row) => sum + row.center.y, 0) / broadRows.length;
+      assert.ok(Math.abs(cloudHeight - cloudHeights.get(particle.uniqueId)) < .1,
+        'extending the falling stem must not pull the broad cloud down from grass height');
     }
     assert.deepEqual(Array.from(mesh.getVerticesData('position')), positions);
     assert.deepEqual(Array.from(mesh.getVerticesData('normal')), normals);

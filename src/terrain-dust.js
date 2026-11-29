@@ -108,7 +108,8 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
     else mesh.scaling.set(size * 0.65, size * 0.65 * 0.55, 1);
     mesh.computeWorldMatrix(true);
     particles.add({ mesh, anchor, owner, ready: mesh.isReady(true), requestedAt: now,
-      x: position.x, y: position.y, z: position.z, size, stage, start: now + random() * (stage === 3 && reducedMotion ? 15 : 65),
+      x: position.x, y: stage === 3 && emitter ? Math.max(0.50, position.y) : position.y, z: position.z, size, stage,
+      start: now + random() * (stage === 3 && reducedMotion ? 15 : 65),
       duration: stage === 3 && emitter ? (reducedMotion ? 1400 + random() * 250 : 4200 + random() * 500) : reducedMotion ? 300 : 430 + random() * 180,
       dx: (random() - 0.5) * 0.10, dz: (random() - 0.5) * 0.10,
       rise: reducedMotion ? 0.035 : 0.07 + random() * 0.08,
@@ -246,11 +247,11 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
             particle.head = particle.release.position.add(particle.release.velocity.scale(distance));
             particle.head.addInPlaceFromFloats(particle.dx * seconds * 0.25, seconds * 0.025, particle.dz * seconds * 0.25);
           }
-          // Older gas stays near its birth point; only the fresh lower end is
-          // drawn out by falling stone. Never drag the upper cloud down to a cap.
+          // The broad cloud stays beside the surviving tiles, including when
+          // later pulses begin on fragments that have already fallen below them.
           const head = particle.head;
           const tail = new Vector3(particle.x + particle.dx * t * 0.4,
-            particle.y + (reducedMotion ? 0.025 : 0.065) * spread, particle.z + particle.dz * t * 0.4);
+            particle.y + (reducedMotion ? 0.035 : 0.14) * spread, particle.z + particle.dz * t * 0.4);
           const direction = tail.subtract(head), distance = direction.length();
           const length = Math.max(0.02, distance);
           const along = distance > 0.001 ? direction.scale(1 / distance) : new Vector3(0, 1, 0);
@@ -269,6 +270,10 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
           const widths = [], alphas = [], dispersions = [];
           const projection = camera ? particle.mesh.computeWorldMatrix(true).multiply(camera.getTransformationMatrix()) : null;
           const projected = Vector3.Zero();
+          // Reserve the upper half of the texture for a fixed-height cloud.
+          // Stretch only the thin connection, not the cap's distance below the
+          // board: a fractional cap would descend as the fragments fall farther.
+          const capLength = Math.min(reducedMotion ? 0.38 : 0.55, length * 0.55);
           for (let row = 0; row < ribbonRows; row++) {
             const height = row / (ribbonRows - 1);
             // Lower rows were emitted later. Expansion and breakup travel down
@@ -278,7 +283,9 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
             const lifetime = Math.max(1, particle.duration - birthOffset);
             const dispersion = Math.min(1, rowAge / lifetime);
             const opening = smooth(rowAge / (reducedMotion ? 400 : 1150));
-            const width = baseWidth * (0.65 + (reducedMotion ? 2.2 : 3.8) * opening + dispersion * 1.3);
+            const cap = smooth((height - 0.45) / 0.35);
+            const width = baseWidth * (0.65 + (1.1 + cap * (reducedMotion ? 1.5 : 4.0)) * opening + dispersion * (0.45 + cap * 1.2));
+            const alongDistance = height < 0.5 ? height * 2 * (length - capLength) : length - (1 - height) * 2 * capLength;
             const bend = Math.sin(height * 8 + particle.dx * 80 + rowAge * 0.0006) * width * 0.13 * Math.sin(height * Math.PI);
             let alphaSum = 0;
             widths.push(width); dispersions.push(dispersion);
@@ -294,7 +301,7 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
               const curl = Math.sin(height * 22 + across * 9 + particle.dx * 90 + rowAge * 0.001) *
                 Math.sin(across * Math.PI * 2) * Math.sin(height * Math.PI) * width * dispersion * 0.1;
               particle.ribbonPositions[id * 3] = bend + (across - 0.5) * width + curl;
-              particle.ribbonPositions[id * 3 + 1] = (height - 0.5) * length;
+              particle.ribbonPositions[id * 3 + 1] = alongDistance - length * 0.5;
               let viewFade = 1;
               if (projection) {
                 Vector3.TransformCoordinatesFromFloatsToRef(particle.ribbonPositions[id * 3], particle.ribbonPositions[id * 3 + 1], 0, projection, projected);
