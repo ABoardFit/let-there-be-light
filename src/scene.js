@@ -766,8 +766,14 @@ export async function createWorld(canvas, { state, onTileClick, onHover, onViewS
         mesh.parent = tileRoot; mesh.material = mat; mesh.isPickable = false; glow.addExcludedMesh(mesh); details.push(mesh);
       });
     }
+    const dustBodies = groundTiles.map((tile, index) => {
+      const bounds = tile.getBoundingInfo().boundingBox;
+      const minimum = bounds.minimum.multiply(tile.scaling).add(tile.position).add(tileRoots[index].position);
+      const maximum = bounds.maximum.multiply(tile.scaling).add(tile.position).add(tileRoots[index].position);
+      return { minimum, maximum, baseMinimumY: minimum.y, baseMaximumY: maximum.y, enabled: true };
+    });
     return {
-      root, groundTiles, tileRoots, heights, stages, damage, details, patternIds, size: boardSize,
+      root, groundTiles, tileRoots, heights, stages, damage, details, patternIds, dustBodies, size: boardSize,
       dispose() {
         damage.forEach((item) => item?.dispose());
         const removed = new Set([...groundTiles, ...details]);
@@ -1189,6 +1195,10 @@ export async function createWorld(canvas, { state, onTileClick, onHover, onViewS
       shadows.addShadowCaster(replacement); glow.addExcludedMesh(replacement); soilFill.includedOnlyMeshes.push(replacement);
       terrain.groundTiles[i] = replacement; terrain.patternIds[i] = nextPatterns[i];
       terrain.tileRoots[i].position.copyFrom(flatCoord(i, terrain.size));
+      const bounds = replacement.getBoundingInfo().boundingBox, body = terrain.dustBodies[i];
+      body.minimum.copyFrom(bounds.minimum).multiplyInPlace(replacement.scaling).addInPlace(replacement.position).addInPlace(terrain.tileRoots[i].position);
+      body.maximum.copyFrom(bounds.maximum).multiplyInPlace(replacement.scaling).addInPlace(replacement.position).addInPlace(terrain.tileRoots[i].position);
+      body.baseMinimumY = body.minimum.y; body.baseMaximumY = body.maximum.y;
     });
     terrain.details.forEach(mesh => mesh.setEnabled(true));
   };
@@ -1455,6 +1465,13 @@ export async function createWorld(canvas, { state, onTileClick, onHover, onViewS
       const t = clamp((now - job.started) / job.duration); job.update(t);
       if (t >= 1) { animations.delete(job); job.resolve(); }
     });
+    const dustTerrain = activeTerrain();
+    dustTerrain.dustBodies.forEach((body, index) => {
+      body.enabled = dustTerrain.stages[index] < 3;
+      body.minimum.y = body.baseMinimumY + dustTerrain.heights[index];
+      body.maximum.y = body.baseMaximumY + dustTerrain.heights[index];
+    });
+    terrainDust.setOccluders(dustTerrain.root, dustTerrain.dustBodies);
     terrainDust.update(now);
     actors.forEach(updateActorBillboard);
     scene.render();

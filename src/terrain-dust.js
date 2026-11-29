@@ -1,9 +1,10 @@
 import { DynamicTexture } from '@babylonjs/core/Materials/Textures/dynamicTexture.js';
 import { StandardMaterial } from '@babylonjs/core/Materials/standardMaterial.js';
+import { MaterialPluginBase } from '@babylonjs/core/Materials/materialPluginBase.js';
 import { CreatePlane } from '@babylonjs/core/Meshes/Builders/planeBuilder.js';
 import { Mesh } from '@babylonjs/core/Meshes/mesh.js';
 import { VertexData } from '@babylonjs/core/Meshes/mesh.vertexData.js';
-import { Vector3, Quaternion } from '@babylonjs/core/Maths/math.vector.js';
+import { Vector3, Quaternion, Matrix } from '@babylonjs/core/Maths/math.vector.js';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode.js';
 
 const randomSource = seed => () => {
@@ -11,9 +12,61 @@ const randomSource = seed => () => {
   return seed / 4294967296;
 };
 
+class DustBodyMask extends MaterialPluginBase {
+  constructor(material, state) {
+    super(material, 'DustBodyMask', 210, { DUST_BODY_MASK: true }, true, false);
+    this.state = state; this.registerForExtraEvents = true; this.doNotSerialize = true;
+    this._enable(true);
+  }
+  getClassName() { return 'DustBodyMask'; }
+  getUniforms() {
+    return { ubo: [
+      { name: 'dustBodyInverse', size: 16, type: 'mat4' },
+      { name: 'dustBodyEnabled', size: 1, type: 'float' },
+      { name: 'dustViewportFade', size: 2, type: 'vec2' },
+      { name: 'dustBodyMinimum', size: 4, type: 'vec4', arraySize: 25 },
+      { name: 'dustBodyMaximum', size: 4, type: 'vec4', arraySize: 25 },
+    ], fragment: `uniform mat4 dustBodyInverse; uniform float dustBodyEnabled; uniform vec2 dustViewportFade;
+      uniform vec4 dustBodyMinimum[25]; uniform vec4 dustBodyMaximum[25];` };
+  }
+  hardBindForSubMesh(uniformBuffer, scene, engine, subMesh) {
+    const stage3 = subMesh.getMesh().metadata?.dustStage === 3;
+    const viewport = scene.activeCamera?.viewport, height = engine.getRenderHeight();
+    uniformBuffer.updateFloat2('dustViewportFade', viewport ? viewport.y * height : 0,
+      stage3 && viewport?.y > 0 ? viewport.height * height * 0.11 : 0);
+    uniformBuffer.updateMatrix('dustBodyInverse', this.state.inverse);
+    uniformBuffer.updateFloat('dustBodyEnabled', stage3 && this.state.count ? 1 : 0);
+    uniformBuffer.updateFloatArray('dustBodyMinimum', this.state.minimum);
+    uniformBuffer.updateFloatArray('dustBodyMaximum', this.state.maximum);
+  }
+  getCustomCode(shaderType) {
+    if (shaderType !== 'fragment') return null;
+    return { CUSTOM_FRAGMENT_BEFORE_FRAGCOLOR: `
+      if (dustViewportFade.y > 0.0) {
+        color.a *= smoothstep(0.0, dustViewportFade.y, gl_FragCoord.y - dustViewportFade.x);
+      }
+      if (dustBodyEnabled > 0.5) {
+        vec3 dustBodyPoint = (dustBodyInverse * vec4(vPositionW, 1.0)).xyz;
+        for (int dustBodyIndex = 0; dustBodyIndex < 25; dustBodyIndex++) {
+          vec4 dustMinimum = dustBodyMinimum[dustBodyIndex];
+          vec3 dustMaximum = dustBodyMaximum[dustBodyIndex].xyz;
+          if (dustMinimum.w > 0.5 && dustBodyPoint.y >= dustMinimum.y && dustBodyPoint.y <= dustMaximum.y) {
+            vec2 dustSideGap = max(dustMinimum.xz - dustBodyPoint.xz, dustBodyPoint.xz - dustMaximum.xz);
+            float dustOutside = max(dustSideGap.x, dustSideGap.y);
+            if (dustOutside <= 0.0) discard;
+            color.a *= smoothstep(0.0, 0.018, dustOutside);
+          }
+        }
+      }
+    ` };
+  }
+}
+
 // One small, irregular opacity texture and one plane geometry serve every burst.
 // Positions remain under the crack's tile root, including while the board turns.
 export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
+  const bodyMask = { root: null, bodies: [], inverse: Matrix.Identity(), count: 0,
+    minimum: new Float32Array(25 * 4), maximum: new Float32Array(25 * 4) };
   const texture = new DynamicTexture('terrain-dust-grain', 64, scene, false);
   const context = texture.getContext(), pixels = context.createImageData(64, 64);
   const random = randomSource(7319), lobes = Array.from({ length: 9 }, () => ({
@@ -97,6 +150,7 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
   trailPrototype.hasVertexAlpha = true; trailPrototype.material = trailMaterial;
   trailPrototype.isPickable = false; trailPrototype.visibility = 0.5;
   trailPrototype.setEnabled(false); glow?.addExcludedMesh(trailPrototype);
+  new DustBodyMask(material, bodyMask); new DustBodyMask(trailMaterial, bodyMask);
   const particles = new Set(); let disposed = false;
   const billowGates = [0.24, 0.40, 0.58], billowDepths = [0.05, 0.32, 0.70];
   const remove = particle => {
@@ -199,6 +253,7 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
     return normal.normalize();
   };
   return {
+    setOccluders(root, bodies) { bodyMask.root = root; bodyMask.bodies = bodies || []; },
     async warm() {
       for (const mesh of [prototype, sidePrototype, trailPrototype]) {
         mesh.computeWorldMatrix(true);
@@ -419,6 +474,18 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
       for (const particle of particles) if (!owner || particle.owner === owner) releaseParticle(particle, now);
     },
     update(now) {
+      bodyMask.count = 0; bodyMask.minimum.fill(0);
+      if (bodyMask.root && !bodyMask.root.isDisposed()) {
+        bodyMask.root.computeWorldMatrix(true).invertToRef(bodyMask.inverse);
+        for (const body of bodyMask.bodies) {
+          if (body.enabled === false || bodyMask.count >= 25) continue;
+          const offset = bodyMask.count++ * 4;
+          bodyMask.minimum[offset] = body.minimum.x; bodyMask.minimum[offset + 1] = body.minimum.y;
+          bodyMask.minimum[offset + 2] = body.minimum.z; bodyMask.minimum[offset + 3] = 1;
+          bodyMask.maximum[offset] = body.maximum.x; bodyMask.maximum[offset + 1] = body.maximum.y;
+          bodyMask.maximum[offset + 2] = body.maximum.z;
+        }
+      }
       for (const particle of particles) {
         if (!particle.ready) {
           if (particle.mesh.isDisposed() || particle.owner?.isDisposed() || now - particle.requestedAt > 2000) { remove(particle); continue; }
@@ -570,6 +637,7 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
     dispose() {
       if (disposed) return;
       disposed = true; clear(); glow?.removeExcludedMesh(prototype);
+      bodyMask.root = null; bodyMask.bodies = []; bodyMask.count = 0;
       prototype.dispose(false, false); material.dispose(false, false); texture.dispose();
       glow?.removeExcludedMesh(sidePrototype); sidePrototype.dispose(false, false); sideMaterial.dispose(false, false);
       glow?.removeExcludedMesh(trailPrototype); trailPrototype.dispose(false, false); trailMaterial.dispose(false, false); trailTexture.dispose();
