@@ -1204,6 +1204,15 @@ export async function createWorld(canvas, { state, onTileClick, onHover, onViewS
       if (disposed) return false;
       const damage = getDamage(terrain, index), tile = terrain.groundTiles[index];
       terrain.stages[index] = next;
+      const column = index % terrain.size, row = Math.floor(index / terrain.size);
+      const neighbors = [column + 1 < terrain.size ? index + 1 : -1, row > 0 ? index - terrain.size : -1,
+        column > 0 ? index - 1 : -1, row + 1 < terrain.size ? index + terrain.size : -1];
+      const sideOcclusion = neighbors.map(neighbor => {
+        if (neighbor < 0 || terrain.stages[neighbor] >= 3) return null;
+        const adjacent = terrain.groundTiles[neighbor], bounds = adjacent.getBoundingInfo().boundingBox;
+        const height = terrain.heights[neighbor] - terrain.heights[index] + adjacent.position.y;
+        return [height + bounds.minimum.y * adjacent.scaling.y, height + bounds.maximum.y * adjacent.scaling.y];
+      });
       if (next === 1) {
         const surface = createBakedCrackedSurface(tile, damage.crack, damage.template.stages, damage.family);
         // A new authored-height shell has its own draw wrappers. Keep the
@@ -1236,15 +1245,15 @@ export async function createWorld(canvas, { state, onTileClick, onHover, onViewS
         if (!await prepareBakedSplit(terrain, index, damage)) return false;
         damage.fragments.forEach(({ root }) => root.setEnabled(true));
         damage.releaseCrackedShell?.(); damage.crack.setEnabled(false);
+        terrainDust.clear(tile.parent);
         let dustPulse = 0;
         await animate(420, (t) => {
           damage.splitRoof.update(ease(t));
           const pulses = [0.24, 0.62];
           while (dustPulse < pulses.length && t >= pulses[dustPulse]) {
             const now = performance.now();
-            if (dustPulse === 0) terrainDust.emit(damage.crack, 2, damage.patternId ?? index, now, { count: reducedMotion ? 2 : 4 });
             terrainDust.emitFragments(damage.fragments, 2, (damage.patternId ?? index) + dustPulse * 701, tile.parent, now,
-              { count: reducedMotion ? 4 : 8, pulse: dustPulse });
+              { count: reducedMotion ? 4 : 8, topCount: reducedMotion ? 2 : 4, pulse: dustPulse, sideOcclusion });
             dustPulse++;
           }
         });
@@ -1272,7 +1281,7 @@ export async function createWorld(canvas, { state, onTileClick, onHover, onViewS
           });
           const pulses = [0.08, 0.24, 0.42];
           while (dustPulse < pulses.length && t >= pulses[dustPulse]) {
-            terrainDust.emitFragments(damage.fragments, 3, (damage.patternId ?? index) + dustPulse * 701, tile.parent);
+            terrainDust.emitFragments(damage.fragments, 3, (damage.patternId ?? index) + dustPulse * 701, tile.parent, performance.now(), { sideOcclusion });
             dustPulse++;
           }
         });

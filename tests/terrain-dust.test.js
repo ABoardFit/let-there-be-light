@@ -181,7 +181,7 @@ test('falling stone stays connected until fading out, then its dust disperses fr
     const positions = [], normals = [], indices = [];
     for (const [axis, sign] of [[0, 1], [2, 1], [0, -1], [2, -1]]) {
       const start = positions.length / 3;
-      for (const y of [-.45, -.2, .05]) for (const horizontal of [-.5, 0, .5]) {
+      for (const y of [-.45, -.2, .24]) for (const horizontal of [-.5, 0, .5]) {
         positions.push(axis === 0 ? sign * .5 : horizontal, y, axis === 2 ? sign * .5 : horizontal);
         normals.push(axis === 0 ? sign : 0, 0, axis === 2 ? sign : 0);
       }
@@ -194,12 +194,12 @@ test('falling stone stays connected until fading out, then its dust disperses fr
     // material-1 walls. Dust must reach these exposed fracture branches too.
     for (const [axis, sign] of [[0, 1], [2, 1], [0, -1], [2, -1]]) {
       const start = positions.length / 3, indexStart = indices.length;
-      for (const y of [-.45, -.2, .05]) for (const horizontal of [-.5, 0, .5]) {
+      for (const y of [-.45, -.2, .17]) for (const horizontal of [-.5, -.25, 0, .25, .5]) {
         positions.push(axis === 0 ? 0 : horizontal, y, axis === 2 ? 0 : horizontal);
         normals.push(axis === 0 ? sign : 0, 0, axis === 2 ? sign : 0);
       }
-      for (let y = 0; y < 2; y++) for (let x = 0; x < 2; x++) {
-        const a = start + y * 3 + x; indices.push(a, a + 1, a + 3, a + 1, a + 4, a + 3);
+      for (let y = 0; y < 2; y++) for (let x = 0; x < 4; x++) {
+        const a = start + y * 5 + x; indices.push(a, a + 1, a + 5, a + 1, a + 6, a + 5);
       }
       cutSurfaces.push({ id: axis === 0 ? 0 : 1, indexStart, indexCount: indices.length - indexStart });
     }
@@ -220,7 +220,7 @@ test('falling stone stays connected until fading out, then its dust disperses fr
     const fragment = { part: 9, mesh }, dust = createTerrainDust(scene);
     const particles = () => scene.meshes.filter(m => m.metadata?.terrainDust && (m.metadata.dustStage !== 3 || !m.metadata.dustBillow));
     dust.emitFragments([fragment], 2, 3, owner, 1000);
-    const sides = particles(), branches = new Set(), cutIds = new Set();
+    const partial = particles(), sides = partial.filter(p => p.metadata.dustOutlet === 'side'), branches = new Set(), cutIds = new Set();
     assert.ok(sides.length > 0);
     for (const side of sides) {
       const point = side.metadata.emitterLocalPoint;
@@ -253,7 +253,7 @@ test('falling stone stays connected until fading out, then its dust disperses fr
       return Vector3.DistanceSquared(Vector3.FromArray(rendered, vertex * 3), Vector3.FromArray(positions, vertex * 3)) < 1e-7;
     }), 'the fixed lower lip of an opened cut must still be able to vent dust');
     const sideBirths = new Map(sides.map(side => [side.uniqueId, { position: side.parent.position.clone(), width: side.scaling.x }]));
-    sides.forEach(side => { side.isReady = () => true; }); dust.update(1001); dust.update(1300);
+    partial.forEach(side => { side.isReady = () => true; }); dust.update(1001); dust.update(1300);
     for (const side of sides) {
       const birth = sideBirths.get(side.uniqueId), position = side.parent.position;
       assert.ok(side.metadata.dustBillow && side.metadata.dustOrigin === 'side' && !side.metadata.dustTrail);
@@ -262,6 +262,48 @@ test('falling stone stays connected until fading out, then its dust disperses fr
         'side puffs must move away from the fractured face rather than stay stuck to it');
     }
     dust.clear(owner); assert.equal(particles().length, 0);
+    // Contacting neighbors suppress only covered side outlets. Actual upper
+    // cut rims keep a fixed budget and remain close to their moving mouths.
+    const covered = [-.8, .4], topCounts = [];
+    for (const sideOcclusion of [null, [covered, covered, covered, covered], [covered, covered, null, covered]]) {
+      dust.emitFragments([fragment], 2, 31, owner, 1400, { topCount: 4, sideOcclusion });
+      const tops = particles().filter(p => p.metadata.dustOutlet === 'top'), lateral = particles().filter(p => p.metadata.dustOutlet === 'side');
+      topCounts.push(tops.length); assert.equal(tops.length, 4, 'blocked sides cannot redirect their budget into extra top dust');
+      if (sideOcclusion?.every(Boolean)) assert.equal(lateral.length, 0, 'all contacting faces must suppress side dust');
+      if (sideOcclusion && !sideOcclusion.every(Boolean)) assert.ok(lateral.length > 0 && lateral.every(p => p.metadata.dustOutletEdge === 2));
+      const topRegions = new Set();
+      for (const puff of tops) {
+        const vertex = puff.metadata.emitterVertexIndex, point = Vector3.FromArray(puff.metadata.emitterLocalPoint);
+        assert.equal(puff.metadata.sourceMaterialIndex, 2); assert.ok(vertex >= outerVertexCount);
+        assert.ok(Vector3.Distance(point, Vector3.FromArray(rendered, vertex * 3)) < 1e-8 && positions[vertex * 3 + 1] === .17,
+          'top dust must originate on the actual deformed upper cut rim');
+        assert.ok(puff.parent.position.y > point.y + .05 && puff.parent.position.y < point.y + .12,
+          'top dust must rise directly from the current rim instead of starting detached above the whole fragment');
+        topRegions.add(`${Math.round(point.x * 5)},${Math.round(point.z * 5)}`);
+      }
+      assert.ok(topRegions.size >= 3 && tops.some(p => Math.hypot(...[p.metadata.emitterLocalPoint[0], p.metadata.emitterLocalPoint[2]]) < .2),
+        'top emissions must include the central seam and several spatial branches');
+      dust.clear(owner);
+    }
+    assert.equal(new Set(topCounts).size, 1);
+    const loweredRims = rendered.map((value, i) => i % 3 === 1 && positions[i] >= .16 ? value - .14 : value);
+    target.setPositions(loweredRims);
+    dust.emitFragments([fragment], 2, 32, owner, 1450, { count: 0, topCount: 4, sideOcclusion: [covered, covered, covered, covered] });
+    assert.equal(particles().length, 4, 'a dipped upper rim must retain its top emission budget');
+    for (const puff of particles()) {
+      const index = puff.metadata.emitterVertexIndex, point = Vector3.FromArray(puff.metadata.emitterLocalPoint);
+      assert.equal(positions[index * 3 + 1], .17); assert.ok(point.y < .1);
+      assert.ok(Vector3.Distance(point, Vector3.FromArray(loweredRims, index * 3)) < 1e-8,
+        'top emitters must track lowered real lips instead of only the highest fragment');
+      assert.ok(puff.parent.position.y > point.y + .05 && puff.parent.position.y < point.y + .12);
+    }
+    dust.clear(owner); target.setPositions(rendered);
+    dust.emitFragments([fragment], 3, 7, owner, 1500, { sideOcclusion: [covered, covered, covered, covered] });
+    assert.equal(particles().length, 0, 'fall dust cannot fall back to a source still hidden against neighbors');
+    root.position.y = -1.3;
+    dust.emitFragments([fragment], 3, 7, owner, 1550, { sideOcclusion: [covered, covered, covered, covered] });
+    assert.ok(particles().length > 0, 'falling fragments may emit once they are below the neighboring ground');
+    dust.clear(owner); root.position.y = 0;
     dust.emitFragments([fragment], 3, 7, owner, 2000);
     const surfacePoints = new Map();
     for (const particle of particles()) {

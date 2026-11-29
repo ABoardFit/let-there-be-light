@@ -131,16 +131,17 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
   };
   const spawn = (owner, stage, tileIndex, random, now, position, emitter = null, billow = null) => {
     const anchor = new TransformNode(`terrain-dust-anchor-${stage}`, scene); anchor.parent = owner;
-    const source = stage === 3 && emitter ? trailPrototype : stage === 2 && emitter?.outlet === 'side' ? sidePrototype : prototype;
+    const source = stage === 3 && emitter ? trailPrototype : stage === 2 && emitter?.outlet ? sidePrototype : prototype;
     const mesh = source.clone(`terrain-dust-${stage}`, anchor, true);
     mesh.setEnabled(true); mesh.visibility = 0; mesh.isPickable = false;
     mesh.metadata = { terrainDust: true, dustStage: stage, tileIndex,
-      dustOrigin: billow && stage === 3 ? 'diffusion' : emitter ? (stage === 2 ? 'side' : 'fragment') : 'crack', emitterPart: emitter?.part,
+      dustOrigin: billow && stage === 3 ? 'diffusion' : emitter ? (stage === 2 ? (emitter.outlet === 'top' ? 'crack' : 'side') : 'fragment') : 'crack', emitterPart: emitter?.part,
       dustBillow: Boolean(billow), sourceRibbon: billow?.sourceRibbon,
       emitterVertexIndex: emitter?.index, sourceMaterialIndex: emitter?.materialIndex, sourceTriangle: emitter?.triangle,
       emitterLocalNormal: emitter?.normal?.asArray(), cutId: emitter?.cutId,
       dustOutlet: emitter?.outlet, dustOutletEdge: emitter?.edge, emitterVentDirection: emitter?.vent?.asArray(),
       emitterNormalClearance: emitter?.normalClearance, emitterVentClearance: emitter?.ventClearance,
+      emitterRimHeight: emitter?.outlet === 'top' ? emitter.position.y : undefined,
       emitterId: emitter?.mesh.uniqueId, emitterLocalPoint: emitter?.point.asArray() };
     glow?.addExcludedMesh(mesh);
     const size = billow ? 0.55 + random() * 0.15 : (stage === 2 ? 0.20 : stage === 3 ? 0.16 : 0.18) + random() * 0.12;
@@ -153,7 +154,7 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
       start: now + (billow ? 0 : random() * (stage === 3 && reducedMotion ? 15 : 65)),
       duration: billow?.duration ?? (stage === 3 && emitter ? (reducedMotion ? 1000 + random() * 150 : 2100 + random() * 350) : reducedMotion ? 300 : 430 + random() * 180),
       dx: billow?.dx ?? (random() - 0.5) * 0.10, dz: billow?.dz ?? (random() - 0.5) * 0.10,
-      rise: billow ? (stage === 2 ? (reducedMotion ? 0.06 : 0.30) : reducedMotion ? 0.025 : 0.10) : reducedMotion ? 0.035 : 0.07 + random() * 0.08,
+      rise: billow?.rise ?? (billow ? (stage === 2 ? (reducedMotion ? 0.06 : 0.30) : reducedMotion ? 0.025 : 0.10) : reducedMotion ? 0.035 : 0.07 + random() * 0.08),
       phase: stage === 3 && emitter ? random() * Math.PI * 2 : 0,
       billow, billowGate: 0,
       emitter: stage === 3 ? emitter : null, previous: position.clone(), previousTime: now, velocity: Vector3.Zero(),
@@ -228,7 +229,7 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
 
       }
     },
-    emitFragments(fragments, stage, seed, owner, now = performance.now(), { count: requestedCount, pulse = 0 } = {}) {
+    emitFragments(fragments, stage, seed, owner, now = performance.now(), { count: requestedCount, pulse = 0, topCount, sideOcclusion } = {}) {
       if (disposed || owner.isDisposed()) return;
       const random = randomSource(seed + stage * 997), inverse = owner.computeWorldMatrix(true).clone().invert();
       if (stage === 2) {
@@ -252,7 +253,7 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
           const surfaces = mesh.metadata.cutSurfaces?.length ? mesh.metadata.cutSurfaces : [sub];
           for (const surface of surfaces) {
             const regionId = surface.id ?? `part-${fragment.part}`;
-            if (!regions.has(regionId)) regions.set(regionId, { radius: 0, active: false });
+            if (!regions.has(regionId)) regions.set(regionId, { radius: 0, active: false, top: -Infinity });
             const region = regions.get(regionId);
             const stride = Math.max(3, Math.ceil(surface.indexCount / 64 / 3) * 3);
             for (let i = surface.indexStart + (pulse % 2) * 3; i < surface.indexStart + surface.indexCount; i += stride) {
@@ -263,9 +264,41 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
               if (position.y < -0.60 || position.y > 0.65) continue;
               const radius = Math.max(Math.abs(position.x), Math.abs(position.z));
               if (position.y < 0.18) region.radius = Math.max(region.radius, radius);
+              region.top = Math.max(region.top, position.y);
               region.active ||= moving;
               cuts.push({ mesh, part: fragment.part, index, point, normal, position, outward, radius, moving, regionId, toOwner,
+                originalHeight: originalPositions[index * 3 + 1],
                 materialIndex: 2, triangle: i / 3, cutId: surface.id });
+            }
+            // Triangle strides often only encounter a wall's lower corner.
+            // Retain actual upper-rim corners separately, including the one
+            // nearest the junction, without changing the accepted side sample.
+            const rimColumns = new Map();
+            for (let i = surface.indexStart; i < surface.indexStart + surface.indexCount; i++) {
+              const index = indices[i];
+              const y = originalPositions[index * 3 + 1];
+              if (y < 0.13) continue;
+              const key = `${Math.round(originalPositions[index * 3] / 0.035)}:${Math.round(originalPositions[index * 3 + 2] / 0.035)}`;
+              const previous = rimColumns.get(key);
+              if (!previous || y > originalPositions[previous.index * 3 + 1]) rimColumns.set(key, { index, triangle: Math.floor(i / 3) });
+            }
+            const rimIndices = new Map([...rimColumns.values()].map(({ index, triangle }) => [index, triangle]));
+            const rimList = [...rimIndices.keys()];
+            if (rimList.length) {
+              const nearest = rimList.reduce((a, b) => originalPositions[a * 3] ** 2 + originalPositions[a * 3 + 2] ** 2 <
+                originalPositions[b * 3] ** 2 + originalPositions[b * 3 + 2] ** 2 ? a : b);
+              const step = Math.max(1, Math.ceil(rimList.length / 47));
+              const retained = new Set([nearest]);
+              for (let i = 0; i < rimList.length && retained.size < 48; i += step) retained.add(rimList[i]);
+              for (const index of retained) {
+                const point = localPoint(mesh, index), normal = cutNormal(mesh, index);
+                const position = Vector3.TransformCoordinates(point, toOwner);
+                const outward = Vector3.TransformCoordinates(point.add(normal), toOwner).subtract(position).normalize();
+                const moving = !mesh.morphTargetManager || Vector3.DistanceSquared(point, Vector3.FromArray(originalPositions, index * 3)) >= 1e-7;
+                region.active ||= moving;
+                cuts.push({ mesh, part: fragment.part, index, point, normal, position, outward, moving, regionId, toOwner,
+                  originalHeight: originalPositions[index * 3 + 1], materialIndex: 2, triangle: rimIndices.get(index), cutId: surface.id, rimSample: true });
+              }
             }
           }
         }
@@ -274,12 +307,16 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
         // Emit at the outlets of opened cuts, rather than buried faces inside
         // the block. The still lower lip can emit when its opposing lip moves.
         const sides = cuts.filter(c => {
-          if (!regions.get(c.regionId).active || c.position.y >= 0.18) return false;
+          if (c.rimSample || !regions.get(c.regionId).active || c.position.y >= 0.18) return false;
           const ratios = [c.position.x / boundary[1], c.position.z / boundary[3], c.position.x / boundary[0], c.position.z / boundary[2]];
           c.edge = ratios.indexOf(Math.max(...ratios));
+          const covered = sideOcclusion?.[c.edge];
+          if (covered && c.position.y >= covered[0] - 0.015 && c.position.y <= covered[1] + 0.015) return false;
           return ratios[c.edge] >= 0.88;
         });
-        const tops = cuts.filter(c => c.moving && c.position.y >= 0.10);
+        // The upper rim stays the upper rim when a roof piece tilts downward.
+        // Selecting by the whole cut's current maximum discards those inner lips.
+        const tops = cuts.filter(c => regions.get(c.regionId).active && c.rimSample);
         const selected = [], sideBudget = Math.min(count, pulse === 0 ? 8 : 6);
         // Every broken outer edge gets a lower and an upper outlet when possible,
         // rather than spending most samples on widely separated back corners.
@@ -293,8 +330,26 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
           if (choices.length) selected.push({ ...choices[0], outlet: 'side' });
         }
         const unusedTops = tops.filter(c => !selected.some(s => s.mesh === c.mesh && s.index === c.index));
-        selected.push(...spatialSamples(unusedTops, count - selected.length, Math.floor(random() * Math.max(1, unusedTops.length))).map(c => ({ ...c, outlet: 'top' })));
+        const innerTops = unusedTops.filter(c => Math.abs(c.position.x) <= Math.max(Math.abs(boundary[0]), boundary[1]) * 0.75 &&
+          Math.abs(c.position.z) <= Math.max(Math.abs(boundary[2]), boundary[3]) * 0.75);
+        const topBudget = topCount ?? count - selected.length;
+        const topSites = innerTops.length >= topBudget ? innerTops : unusedTops;
+        random(); // Keep the accepted side-billow random sequence stable.
+        let center = 0;
+        for (let i = 1; i < topSites.length; i++) if (Math.hypot(topSites[i].position.x, topSites[i].position.z) < Math.hypot(topSites[center].position.x, topSites[center].position.z)) center = i;
+        selected.push(...spatialSamples(topSites, topBudget, center).map(c => ({ ...c, outlet: 'top', edge: undefined })));
         for (const emitter of selected) {
+          if (emitter.outlet === 'top') {
+            emitter.vent = new Vector3(0, 1, 0); emitter.normalClearance = 0.025;
+            const position = Vector3.TransformCoordinates(emitter.point.add(emitter.normal.scale(emitter.normalClearance)), emitter.toOwner);
+            emitter.ventClearance = 0.08;
+            position.y += emitter.ventClearance;
+            spawn(owner, stage, emitter.mesh.metadata.tileIndex, random, now, position, emitter,
+              { duration: reducedMotion ? 300 + random() * 80 : 600 + random() * 150,
+                dx: (random() - 0.5) * (reducedMotion ? 0.06 : 0.22), dz: (random() - 0.5) * (reducedMotion ? 0.06 : 0.22),
+                rise: reducedMotion ? 0.05 : 0.20 });
+            continue;
+          }
           const radial = emitter.outlet === 'side' ? [new Vector3(1, 0, 0), new Vector3(0, 0, 1), new Vector3(-1, 0, 0), new Vector3(0, 0, -1)][emitter.edge]
             : new Vector3(emitter.position.x, 0, emitter.position.z).normalize();
           const vent = radial.subtract(emitter.outward.scale(Vector3.Dot(radial, emitter.outward)));
@@ -320,7 +375,10 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
           const index = indices[i], point = localPoint(mesh, index);
           const position = inOwner(mesh, point, inverse);
           if (stage === 2 && (position.y > 0.12 || position.y < -0.50)) continue;
-          candidates.push({ mesh, part: fragment.part, index, point, position });
+          const edge = Math.abs(position.x) >= Math.abs(position.z) ? (position.x >= 0 ? 0 : 2) : (position.z >= 0 ? 1 : 3);
+          const covered = sideOcclusion?.[edge];
+          if (covered && position.y >= covered[0] - 0.015 && position.y <= covered[1] + 0.015) continue;
+          candidates.push({ mesh, part: fragment.part, index, point, position, edge });
         }
       }
       if (!candidates.length) return;
@@ -498,7 +556,8 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
           particle.anchor.position.set(particle.x + particle.dx * spread, particle.y + particle.rise * spread, particle.z + particle.dz * spread);
           const puffSize = particle.billow ? particle.size * (0.65 + spread * 1.15) : size;
           const sideOutlet = particle.stage === 2 && particle.mesh.metadata.dustOutlet === 'side';
-          particle.mesh.scaling.set(puffSize, puffSize * ((sideOutlet ? 0.85 : 0.55) + 0.15 * t), 1);
+          const topOutlet = particle.stage === 2 && particle.mesh.metadata.dustOutlet === 'top';
+          particle.mesh.scaling.set(puffSize, puffSize * ((sideOutlet ? 0.85 : topOutlet ? 0.75 : 0.55) + 0.15 * t), 1);
         }
         particle.mesh.visibility = particle.ribbonPositions
           ? smooth((now - particle.start) / 100) * (reducedMotion ? 0.22 : 0.36)
