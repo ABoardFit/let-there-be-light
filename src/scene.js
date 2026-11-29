@@ -1398,17 +1398,8 @@ export async function createWorld(canvas, { state, onTileClick, onHover, onViewS
     engine.resize(); const width = canvas.clientWidth || 1, height = canvas.clientHeight || 1;
     const mobile = width <= 760, short = height < 600;
     const dropDepth = -Math.min(0, ...activeTerrain().heights);
-    if (boardPreviewSize !== null) {
-      const top = short ? 135 : mobile ? 150 : 140, bottom = 40;
-      const usable = Math.max(130, height - top - bottom), aspect = width / usable;
-      camera.viewport.x = 0; camera.viewport.width = 1;
-      camera.viewport.y = bottom / height; camera.viewport.height = usable / height;
-      camera.setTarget(new Vector3(0, -0.12 - dropDepth * 0.30, 0)); camera.alpha = -Math.PI / 2; camera.beta = 0.94;
-      const span = boardPreviewSize * STEP, focal = 2 * Math.tan(camera.fov / 2);
-      const baseRadius = Math.max(3.8, 1.3 + (span + 0.70) / (focal * aspect), 1.1 + (span * Math.cos(camera.beta) + 1.05) / focal) + (boardPreviewSize - 1) * 0.50;
-      camera.radius = Math.max(baseRadius, fixedRotationRadius(activeTerrain(), aspect, usable, width, camera.target.y)) + dropDepth * 0.95;
-      return;
-    }
+    // Every preview uses the battle camera and viewport. Changing tile count
+    // changes the board's footprint, never the apparent size of an individual tile.
     const top = mobile ? (short ? 95 : 150) : (short ? 80 : 100);
     const tablet = width > 760 && width <= 1000 && height >= 600;
     const bottom = mobile ? (short ? 205 : 280) : tablet ? 300 : (short ? 170 : 245);
