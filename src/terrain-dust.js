@@ -41,16 +41,15 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
   prototype.isPickable = false; prototype.setEnabled(false); glow?.addExcludedMesh(prototype);
   const trailTexture = new DynamicTexture('terrain-dust-strands', { width: 64, height: 128 }, scene, false);
   const trailContext = trailTexture.getContext(), trailPixels = trailContext.createImageData(64, 128);
-  const grain = randomSource(4107);
   const cloudLobes = [[0.28, 0.18, 0.24, 0.13], [0.55, 0.13, 0.26, 0.14], [0.73, 0.29, 0.21, 0.16], [0.39, 0.34, 0.23, 0.16]];
   const smooth = value => { const t = Math.max(0, Math.min(1, value)); return t * t * (3 - 2 * t); };
   for (let y = 0; y < 128; y++) for (let x = 0; x < 64; x++) {
     const t = y / 127, across = x / 63;
     const center = 0.5 + Math.sin(t * 12) * 0.07 + Math.sin(t * 29) * 0.025;
-    const width = 0.10 + Math.sin(t * Math.PI) * 0.075;
+    const width = 0.18 + Math.sin(t * Math.PI) * 0.065;
     const body = Math.exp(-2 * ((across - center) / width) ** 2);
     const fringe = Math.exp(-2 * ((across - center - 0.14 * Math.sin(t * 8)) / (width * 1.8)) ** 2) * 0.3;
-    const taper = Math.sin(t * Math.PI) ** 0.9;
+    const taper = smooth(t / 0.06) * smooth((1 - t) / 0.08);
     const broken = 0.45 + 0.55 * Math.sin(t * 23 + 1) ** 2;
     let cloud = 0;
     for (const [cx, cy, rx, ry] of cloudLobes) cloud += Math.exp(-2 * (((across - cx) / rx) ** 2 + ((t - cy) / ry) ** 2));
@@ -58,7 +57,8 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
     const edgeFade = smooth(t / 0.045) * smooth(across / 0.08) * smooth((1 - across) / 0.08);
     const core = Math.min(225, cloud * 155) * upper * edgeFade;
     const stem = Math.min(205, (body + fringe) * 185) * taper * broken * (1 - upper * 0.8);
-    trailPixels.data.set([255, 255, 255, Math.max(core, stem) * (0.62 + grain() * 0.38)], (y * 64 + x) * 4);
+    const billow = 0.68 + Math.sin(across * 17 + t * 21) * Math.sin(across * 9 - t * 33) * 0.24;
+    trailPixels.data.set([255, 255, 255, Math.max(core, stem) * billow], (y * 64 + x) * 4);
   }
   trailContext.putImageData(trailPixels, 0, 0); trailTexture.hasAlpha = true;
   // Canvas top maps to UV 1: the old upper end of each ribbon.
@@ -68,12 +68,18 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
   trailMaterial.disableLighting = true; trailMaterial.emissiveColor.copyFrom(material.emissiveColor);
   trailMaterial.diffuseColor.set(0, 0, 0); trailMaterial.specularColor.set(0, 0, 0);
   trailMaterial.transparencyMode = StandardMaterial.MATERIAL_ALPHABLEND; trailMaterial.allowShaderHotSwapping = false;
-  const trailPrototype = new Mesh('terrain-dust-trail-prototype', scene), ribbonRows = 8;
+  const trailPrototype = new Mesh('terrain-dust-trail-prototype', scene), ribbonRows = 20, ribbonColumns = 11;
   const ribbonData = new VertexData(), rp = [], rn = [], ru = [], rc = [], ri = [];
   for (let row = 0; row < ribbonRows; row++) {
     const t = row / (ribbonRows - 1);
-    for (const side of [-1, 1]) { rp.push(side * 0.05, t - 0.5, 0); rn.push(0, 0, -1); ru.push((side + 1) / 2, t); rc.push(1, 1, 1, 1); }
-    if (row) { const a = (row - 1) * 2; ri.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
+    for (let column = 0; column < ribbonColumns; column++) {
+      const across = column / (ribbonColumns - 1);
+      rp.push((across - 0.5) * 0.1, t - 0.5, 0); rn.push(0, 0, -1); ru.push(across, t); rc.push(1, 1, 1, 1);
+      if (row && column) {
+        const a = (row - 1) * ribbonColumns + column - 1;
+        ri.push(a, a + 1, a + ribbonColumns, a + 1, a + ribbonColumns + 1, a + ribbonColumns);
+      }
+    }
   }
   Object.assign(ribbonData, { positions: rp, normals: rn, uvs: ru, colors: rc, indices: ri }); ribbonData.applyToMesh(trailPrototype, true);
   trailPrototype.hasVertexAlpha = true; trailPrototype.material = trailMaterial;
@@ -103,7 +109,7 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
     mesh.computeWorldMatrix(true);
     particles.add({ mesh, anchor, owner, ready: mesh.isReady(true), requestedAt: now,
       x: position.x, y: position.y, z: position.z, size, stage, start: now + random() * (stage === 3 && reducedMotion ? 15 : 65),
-      duration: stage === 3 && emitter ? (reducedMotion ? 1000 + random() * 250 : 3000 + random() * 800) : reducedMotion ? 300 : 430 + random() * 180,
+      duration: stage === 3 && emitter ? (reducedMotion ? 1400 + random() * 250 : 4200 + random() * 500) : reducedMotion ? 300 : 430 + random() * 180,
       dx: (random() - 0.5) * 0.10, dz: (random() - 0.5) * 0.10,
       rise: reducedMotion ? 0.035 : 0.07 + random() * 0.08,
       emitter: stage === 3 ? emitter : null, previous: position.clone(), previousTime: now, velocity: Vector3.Zero(),
@@ -113,6 +119,12 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
   };
   const releaseParticle = (particle, now) => {
     if (!particle.ribbonPositions || particle.release) return;
+    // Capture the final visible surface, even if the animation's last pose was
+    // applied after this frame's dust update. The residual cloud belongs here.
+    if (particle.emitter && !particle.emitter.mesh.isDisposed()) {
+      const inverse = particle.owner.computeWorldMatrix(true).clone().invert();
+      particle.head = inOwner(particle.emitter.mesh, particle.emitter.point, inverse);
+    }
     const position = (particle.head || particle.previous).clone(), velocity = particle.velocity.scale(0.08);
     velocity.x = Math.max(-0.15, Math.min(0.15, velocity.x));
     velocity.y = Math.max(-0.35, Math.min(0.15, velocity.y));
@@ -224,11 +236,9 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
             const current = emitter.mesh.isDisposed() ? particle.previous.clone() : inOwner(emitter.mesh, emitter.point, inverse);
             const elapsed = now - particle.previousTime;
             if (elapsed > 0) particle.velocity.copyFrom(current.subtract(particle.previous).scale(1000 / elapsed));
-            const fromBirth = current.subtract(new Vector3(particle.x, particle.y, particle.z));
-            const travel = fromBirth.length(), maximumTravel = reducedMotion ? 0.45 : 0.95;
-            particle.head = travel > maximumTravel ? new Vector3(particle.x, particle.y, particle.z).add(fromBirth.scale(maximumTravel / travel)) : current;
+            particle.head = current;
             particle.previous.copyFrom(current); particle.previousTime = now;
-            if (emitter.mesh.isDisposed() || now - particle.start >= (reducedMotion ? 40 : 280) || travel >= maximumTravel) releaseParticle(particle, now);
+            if (emitter.mesh.isDisposed() || emitter.mesh.visibility <= 0.001) releaseParticle(particle, now);
           }
           if (particle.release) {
             const seconds = Math.max(0, now - particle.release.time) / 1000;
@@ -254,32 +264,59 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
           particle.anchor.position.copyFrom(middle);
           particle.mesh.rotationQuaternion = Quaternion.RotationQuaternionFromAxis(across, along, normal);
           const baseWidth = (0.055 + particle.size * 0.18) * 1.7;
-          const opening = Math.sqrt(Math.min(1, (now - particle.start) / (reducedMotion ? 240 : 500)));
-          const widths = [], alphas = [];
+          const age = now - particle.start;
+          const feedingTime = Math.max(0, Math.min(age, (particle.release?.time ?? now) - particle.start));
+          const widths = [], alphas = [], dispersions = [];
+          const projection = camera ? particle.mesh.computeWorldMatrix(true).multiply(camera.getTransformationMatrix()) : null;
+          const projected = Vector3.Zero();
           for (let row = 0; row < ribbonRows; row++) {
             const height = row / (ribbonRows - 1);
-            const width = baseWidth * (0.55 + t * 0.5 + (reducedMotion ? 2.2 : 5.0) * height * height * opening) * (1 + t * 0.60);
-            const alpha = 1 - 0.96 * smooth((t - 0.45) / 0.50) * height * height;
-            // Small irregular lateral drift avoids a symmetrical solid cone.
-            const bend = Math.sin(height * 8 + particle.dx * 80) * width * 0.12 * height;
-            widths.push(width); alphas.push(alpha);
-            for (let side = 0; side < 2; side++) {
-              const id = row * 2 + side;
-              particle.ribbonPositions[id * 3] = bend + (side ? 1 : -1) * width * 0.5;
+            // Lower rows were emitted later. Expansion and breakup travel down
+            // the column instead of fading every part of a fixed cone together.
+            const birthOffset = feedingTime * (1 - height);
+            const rowAge = Math.max(0, age - birthOffset);
+            const lifetime = Math.max(1, particle.duration - birthOffset);
+            const dispersion = Math.min(1, rowAge / lifetime);
+            const opening = smooth(rowAge / (reducedMotion ? 400 : 1150));
+            const width = baseWidth * (0.65 + (reducedMotion ? 2.2 : 3.8) * opening + dispersion * 1.3);
+            const bend = Math.sin(height * 8 + particle.dx * 80 + rowAge * 0.0006) * width * 0.13 * Math.sin(height * Math.PI);
+            let alphaSum = 0;
+            widths.push(width); dispersions.push(dispersion);
+            for (let column = 0; column < ribbonColumns; column++) {
+              const across = column / (ribbonColumns - 1), edge = Math.abs(across * 2 - 1);
+              const noise = (Math.sin(height * 35 + across * 23 + particle.dx * 113) +
+                Math.sin(height * 61 - across * 37 + particle.dz * 97)) * 0.25 + 0.5;
+              // Erode the fringe first, then open uneven holes in the interior.
+              // This is spatial breakup, independent of the overall visibility.
+              const threshold = 0.12 + 0.14 * (1 - edge) + noise * 0.14;
+              const alpha = 1 - smooth((dispersion - threshold) / 0.54);
+              const id = row * ribbonColumns + column;
+              const curl = Math.sin(height * 22 + across * 9 + particle.dx * 90 + rowAge * 0.001) *
+                Math.sin(across * Math.PI * 2) * Math.sin(height * Math.PI) * width * dispersion * 0.1;
+              particle.ribbonPositions[id * 3] = bend + (across - 0.5) * width + curl;
               particle.ribbonPositions[id * 3 + 1] = (height - 0.5) * length;
-              particle.ribbonColors[id * 4 + 3] = alpha;
+              let viewFade = 1;
+              if (projection) {
+                Vector3.TransformCoordinatesFromFloatsToRef(particle.ribbonPositions[id * 3], particle.ribbonPositions[id * 3 + 1], 0, projection, projected);
+                // Dust can extend below the play area's viewport. Let it thin
+                // before that edge instead of revealing the rectangular crop.
+                viewFade = smooth((projected.y + 1) / 0.22);
+              }
+              particle.ribbonColors[id * 4 + 3] = alpha * viewFade;
+              alphaSum += alpha;
             }
+            alphas.push(alphaSum / ribbonColumns);
           }
           particle.mesh.updateVerticesData('position', particle.ribbonPositions, true);
           particle.mesh.updateVerticesData('color', particle.ribbonColors);
           Object.assign(particle.mesh.metadata, { dustTrail: true, trailHead: head.asArray(), trailTail: tail.asArray(), trailLength: length,
-            trailWidth: widths.at(-1), trailWidths: widths, trailAlphas: alphas });
+            trailWidth: widths.at(-1), trailWidths: widths, trailAlphas: alphas, trailDispersions: dispersions });
         } else {
           particle.anchor.position.set(particle.x + particle.dx * spread, particle.y + particle.rise * spread, particle.z + particle.dz * spread);
           particle.mesh.scaling.set(size, size * (0.55 + 0.15 * t), 1);
         }
         particle.mesh.visibility = particle.ribbonPositions
-          ? smooth((now - particle.start) / 100) * (1 - t) ** 1.15 * (reducedMotion ? 0.45 : 0.85)
+          ? smooth((now - particle.start) / 100) * (reducedMotion ? 0.22 : 0.36)
           : Math.sin(Math.PI * t) ** 1.4 * (reducedMotion ? 0.45 : 0.85);
       }
     },
