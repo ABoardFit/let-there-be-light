@@ -102,14 +102,24 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
     else mesh.scaling.set(size * 0.65, size * 0.65 * 0.55, 1);
     mesh.computeWorldMatrix(true);
     particles.add({ mesh, anchor, owner, ready: mesh.isReady(true), requestedAt: now,
-      x: position.x, y: position.y, z: position.z, size, stage, start: now + random() * 65,
-      duration: reducedMotion ? 300 : 430 + random() * 180,
+      x: position.x, y: position.y, z: position.z, size, stage, start: now + random() * (stage === 3 && reducedMotion ? 15 : 65),
+      duration: stage === 3 && emitter ? (reducedMotion ? 1000 + random() * 250 : 3000 + random() * 800) : reducedMotion ? 300 : 430 + random() * 180,
       dx: (random() - 0.5) * 0.10, dz: (random() - 0.5) * 0.10,
       rise: reducedMotion ? 0.035 : 0.07 + random() * 0.08,
-      emitter: stage === 3 ? emitter : null,
+      emitter: stage === 3 ? emitter : null, previous: position.clone(), previousTime: now, velocity: Vector3.Zero(),
       ribbonPositions: stage === 3 && emitter ? new Float32Array(rp) : null,
       ribbonColors: stage === 3 && emitter ? new Float32Array(rc) : null,
     });
+  };
+  const releaseParticle = (particle, now) => {
+    if (!particle.ribbonPositions || particle.release) return;
+    const position = (particle.head || particle.previous).clone(), velocity = particle.velocity.scale(0.08);
+    velocity.x = Math.max(-0.15, Math.min(0.15, velocity.x));
+    velocity.y = Math.max(-0.35, Math.min(0.15, velocity.y));
+    velocity.z = Math.max(-0.15, Math.min(0.15, velocity.z));
+    particle.release = { position, velocity, time: now }; particle.emitter = null;
+    Object.assign(particle.mesh.metadata, { dustReleased: true, releaseTime: now,
+      releasePosition: position.asArray(), releaseVelocity: velocity.asArray() });
   };
   const localPoint = (mesh, index) => {
     const positions = mesh.getVerticesData('position'), point = Vector3.FromArray(positions, index * 3);
@@ -193,6 +203,9 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
         spawn(owner, stage, emitter.mesh.metadata.tileIndex, random, now, position, emitter);
       }
     },
+    release(owner, now = performance.now()) {
+      for (const particle of particles) if (!owner || particle.owner === owner) releaseParticle(particle, now);
+    },
     update(now) {
       for (const particle of particles) {
         if (!particle.ready) {
@@ -204,11 +217,25 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
         if (t >= 1 || particle.mesh.isDisposed() || particle.owner?.isDisposed()) { remove(particle); continue; }
         if (t < 0) continue;
         const spread = Math.sin(t * Math.PI / 2), size = particle.size * (0.65 + spread * 0.7);
-        if (particle.emitter) {
+        if (particle.ribbonPositions) {
           const inverse = particle.owner.computeWorldMatrix(true).clone().invert();
-          const emitter = particle.emitter;
-          particle.head = emitter.mesh.isDisposed() ? particle.head || new Vector3(particle.x, particle.y, particle.z)
-            : inOwner(emitter.mesh, emitter.point, inverse);
+          if (particle.emitter) {
+            const emitter = particle.emitter;
+            const current = emitter.mesh.isDisposed() ? particle.previous.clone() : inOwner(emitter.mesh, emitter.point, inverse);
+            const elapsed = now - particle.previousTime;
+            if (elapsed > 0) particle.velocity.copyFrom(current.subtract(particle.previous).scale(1000 / elapsed));
+            const fromBirth = current.subtract(new Vector3(particle.x, particle.y, particle.z));
+            const travel = fromBirth.length(), maximumTravel = reducedMotion ? 0.45 : 0.95;
+            particle.head = travel > maximumTravel ? new Vector3(particle.x, particle.y, particle.z).add(fromBirth.scale(maximumTravel / travel)) : current;
+            particle.previous.copyFrom(current); particle.previousTime = now;
+            if (emitter.mesh.isDisposed() || now - particle.start >= (reducedMotion ? 40 : 280) || travel >= maximumTravel) releaseParticle(particle, now);
+          }
+          if (particle.release) {
+            const seconds = Math.max(0, now - particle.release.time) / 1000;
+            const distance = (1 - Math.exp(-8 * seconds)) / 8;
+            particle.head = particle.release.position.add(particle.release.velocity.scale(distance));
+            particle.head.addInPlaceFromFloats(particle.dx * seconds * 0.25, seconds * 0.025, particle.dz * seconds * 0.25);
+          }
           // Older gas stays near its birth point; only the fresh lower end is
           // drawn out by falling stone. Never drag the upper cloud down to a cap.
           const head = particle.head;
@@ -227,10 +254,11 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
           particle.anchor.position.copyFrom(middle);
           particle.mesh.rotationQuaternion = Quaternion.RotationQuaternionFromAxis(across, along, normal);
           const baseWidth = (0.055 + particle.size * 0.18) * 1.7;
+          const opening = Math.sqrt(Math.min(1, (now - particle.start) / (reducedMotion ? 240 : 500)));
           const widths = [], alphas = [];
           for (let row = 0; row < ribbonRows; row++) {
             const height = row / (ribbonRows - 1);
-            const width = baseWidth * (0.55 + (reducedMotion ? 2.2 : 5.0) * height * height * Math.sqrt(t));
+            const width = baseWidth * (0.55 + t * 0.5 + (reducedMotion ? 2.2 : 5.0) * height * height * opening) * (1 + t * 0.60);
             const alpha = 1 - 0.96 * smooth((t - 0.45) / 0.50) * height * height;
             // Small irregular lateral drift avoids a symmetrical solid cone.
             const bend = Math.sin(height * 8 + particle.dx * 80) * width * 0.12 * height;
@@ -250,7 +278,9 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
           particle.anchor.position.set(particle.x + particle.dx * spread, particle.y + particle.rise * spread, particle.z + particle.dz * spread);
           particle.mesh.scaling.set(size, size * (0.55 + 0.15 * t), 1);
         }
-        particle.mesh.visibility = Math.sin(Math.PI * t) ** 1.4 * (reducedMotion ? 0.45 : 0.85);
+        particle.mesh.visibility = particle.ribbonPositions
+          ? smooth((now - particle.start) / 100) * (1 - t) ** 1.15 * (reducedMotion ? 0.45 : 0.85)
+          : Math.sin(Math.PI * t) ** 1.4 * (reducedMotion ? 0.45 : 0.85);
       }
     },
     clear,

@@ -81,7 +81,7 @@ for (const reducedMotion of [false, true]) test(`dust bursts share resources, fo
   } finally { scene.dispose(); engine.dispose(); }
 });
 
-test('fresh dust follows the falling surface while older gas stays near birth, widens and fades first', () => {
+test('falling stone releases lingering gas that expands independently and cleans up after its source is gone', () => {
   const engine = new NullEngine(), scene = new Scene(engine);
   engine.createCanvas = (width, height) => ({ width, height, getContext: () => ({
     createImageData: (w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }), putImageData() {},
@@ -139,7 +139,7 @@ test('fresh dust follows the falling surface while older gas stays near birth, w
       surfacePoints.set(particle.uniqueId, { point: Vector3.FromArray(rendered, nearest), distance, birth });
     }
     particles().forEach(p => { p.isReady = () => true; }); dust.update(2001);
-    root.rotation.y = .7; root.position.y = -.8; root.scaling.setAll(.86); dust.update(2070);
+    root.rotation.y = .2; root.position.y = -.3; root.scaling.setAll(.86); dust.update(2070);
     const renderedTrail = particle => {
       const positions = particle.getVerticesData('position'), uv = particle.getVerticesData('uv'), colors = particle.getVerticesData('color'), world = particle.computeWorldMatrix(true);
       const rows = new Map();
@@ -165,11 +165,10 @@ test('fresh dust follows the falling surface while older gas stays near birth, w
       assert.ok(Math.abs(visibleClearance.length() - originalSurface.distance * .86) < .008, 'rotation and shrink must preserve the small surface gap rather than erase it');
       assert.ok(Vector3.Dot(visibleClearance.normalize(), expected.subtract(surfaceWorld).normalize()) > .9, 'the surface gap must turn with the fragment');
       assert.equal(particle.metadata.dustOrigin, 'fragment'); assert.equal(particle.metadata.emitterId, mesh.uniqueId);
-      assert.ok(trail.length > trail.width, 'falling dust must connect the source to the older cloud');
-      assert.ok(trail.tail.y > trail.head.y + .3, 'the slower dust end must lag above the falling fragment');
+      assert.ok(trail.tail.y > trail.head.y + .1, 'fresh dust initially follows the falling surface below the older cloud');
     }
     root.position.y = -2; dust.update(2200);
-    assert.ok(particles().some(p => renderedTrail(p).length > earlyTrails.get(p.uniqueId).length + .5), 'continued falling must lengthen the trail without pulling its old gas down to a length cap');
+    assert.ok(particles().every(p => p.metadata.dustReleased), 'a rapidly falling source must release the gas rather than pull it down indefinitely');
     for (const particle of particles()) {
       const before = renderedTrail(particle), inverse = owner.computeWorldMatrix(true).clone().invert();
       const localHead = Vector3.TransformCoordinates(before.head, inverse), localTail = Vector3.TransformCoordinates(before.tail, inverse);
@@ -183,23 +182,31 @@ test('fresh dust follows the falling surface while older gas stays near birth, w
       assert.ok(after.tailAlpha <= after.headAlpha, 'upper old gas must never be more opaque than fresh dust');
       assert.ok(after.rows.every(row => Number.isFinite(row.width) && row.width > 0 && row.alpha >= 0 && row.alpha <= 1));
     }
-    root.position.y = -4; dust.update(2370);
-    assert.ok(particles().length > 0, 'late fade checks must still observe live trails');
+    const released = new Map(particles().map(p => [p.uniqueId, renderedTrail(p)]));
+    root.position.y = -20; dust.update(3300);
+    assert.ok(particles().some(p => p.visibility > .02), 'dust must remain visible after the block fall has finished');
     for (const particle of particles()) {
-      const trail = renderedTrail(particle), expected = Vector3.TransformCoordinates(Vector3.FromArray(particle.metadata.emitterLocalPoint), mesh.computeWorldMatrix(true));
-      assert.ok(Vector3.Distance(trail.head, expected) < 1e-5, 'the fresh lower end must remain attached even late in the lifetime');
-      assert.ok(trail.length > 3, 'a long fall must not force the upper old gas down to the former short cap');
-      assert.ok(trail.tailAlpha < trail.headAlpha && trail.tailAlpha < earlyTrails.get(particle.uniqueId).tailAlpha, 'older upper gas must fade before fresh dust after its expansion period');
+      const trail = renderedTrail(particle), previous = released.get(particle.uniqueId);
+      assert.ok(Vector3.Distance(trail.head, previous.head) < .2, 'released gas must not be dragged down by further source motion');
+      assert.ok(trail.width > previous.width, 'released gas must continue expanding slowly');
       assert.ok(particle.visibility >= 0 && particle.visibility <= 1);
     }
-    dust.update(50000); assert.equal(particles().length, 0);
     assert.deepEqual(Array.from(mesh.getVerticesData('position')), positions);
     assert.deepEqual(Array.from(mesh.getVerticesData('normal')), normals);
     assert.deepEqual(Array.from(target.getPositions()), rendered);
-    dust.emitFragments([fragment], 3, 9, owner, 51000);
-    particles().forEach(p => { p.isReady = () => true; }); dust.update(51001); dust.update(51100);
-    assert.ok(particles().some(p => p.metadata.dustTrail && p.visibility > 0), 'cleanup must also be exercised during a visible trail');
-    dust.dispose(); mesh.morphTargetManager = null; manager.dispose(); mesh.dispose(); root.dispose(); owner.dispose();
+    // Natural completion releases every remaining particle before destroying
+    // source meshes. Future updates must never dereference those disposed meshes.
+    dust.release(owner, 3300); mesh.morphTargetManager = null; manager.dispose(); mesh.dispose(); root.dispose();
+    const forbiddenRead = () => { throw new Error('disposed emitter was accessed'); };
+    mesh.computeWorldMatrix = forbiddenRead; mesh.getVerticesData = forbiddenRead;
+    dust.update(4500);
+    assert.ok(particles().some(p => p.visibility > .02), 'the cloud must survive source disposal and fade over seconds');
+    for (const particle of particles()) {
+      const trail = renderedTrail(particle);
+      assert.ok(trail.tailAlpha < trail.headAlpha, 'older upper gas must fade before fresh dust after its expansion period');
+    }
+    dust.update(7500); assert.equal(particles().length, 0);
+    dust.dispose(); owner.dispose();
     assert.equal(scene.meshes.length, 0); assert.equal(scene.geometries.length, 0); assert.equal(scene.transformNodes.length, 0); assert.equal(scene.textures.length, 0);
   } finally { scene.dispose(); engine.dispose(); }
 });

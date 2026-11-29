@@ -1147,9 +1147,11 @@ export async function createWorld(canvas, { state, onTileClick, onHover, onViewS
     damage.fallingFragments = [...damage.fragments.filter(f => !replaced.has(f.part)), ...damage.secondaryFragments];
     const dispose = damage.dispose;
     let damageDisposed = false;
-    damage.dispose = () => {
+    damage.dispose = ({ preserveDust = false } = {}) => {
       if (damageDisposed) return;
-      damageDisposed = true; terrainDust.clear(tile.parent); damage.releaseCrackedShell?.(); damage.splitRoof?.dispose();
+      damageDisposed = true;
+      if (preserveDust) terrainDust.release(tile.parent); else terrainDust.clear(tile.parent);
+      damage.releaseCrackedShell?.(); damage.splitRoof?.dispose();
       const meshes = new Set(damage.allFragments.map(({ mesh }) => mesh));
       soilFill.includedOnlyMeshes = soilFill.includedOnlyMeshes.filter(mesh => !meshes.has(mesh));
       meshes.forEach(mesh => { shadows.removeShadowCaster(mesh, false); glow.removeExcludedMesh(mesh); });
@@ -1271,7 +1273,7 @@ export async function createWorld(canvas, { state, onTileClick, onHover, onViewS
             dustPulse++;
           }
         });
-        damage.dispose(); terrain.damage[index] = null;
+        damage.dispose({ preserveDust: true }); terrain.damage[index] = null;
       }
     } catch (error) {
       if (error.name === 'AbortError') return false;
