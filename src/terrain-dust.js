@@ -152,6 +152,96 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
   trailPrototype.setEnabled(false); glow?.addExcludedMesh(trailPrototype);
   new DustBodyMask(material, bodyMask); new DustBodyMask(trailMaterial, bodyMask);
   const particles = new Set(); let disposed = false;
+  const flowPoint = Vector3.Zero(), flowShift = Vector3.Zero(), flowPrevious = Vector3.Zero(), flowNext = Vector3.Zero();
+  const flowToBoard = Matrix.Identity(), flowFromBoard = Matrix.Identity();
+  const flowCurl = new Float32Array(ribbonColumns), flowWarp = new Float32Array(ribbonColumns);
+  // Integrate a small air current instead of projecting a whole puff out of a
+  // wall in one frame. The shader still masks any overlap during the turn.
+  const advect = (point, radius, state, offset, dt, seed) => {
+    const x = point.x + state[offset], y = point.y + state[offset + 1], z = point.z + state[offset + 2];
+    let forceX = 0, forceY = 0, forceZ = 0, strongest = 0;
+    for (const body of bodyMask.bodies) {
+      if (body.enabled === false) continue;
+      const lo = body.minimum, hi = body.maximum;
+      if (y < lo.y || y > hi.y + radius * 0.55) continue;
+      const gapX = Math.max(lo.x - x, x - hi.x), gapZ = Math.max(lo.z - z, z - hi.z);
+      if (gapX > radius || gapZ > radius) continue;
+      // The nearest face supplies the normal, including when a broad fringe
+      // reaches the wall before its center does. Tangential motion rounds edges.
+      const left = Math.abs(x - lo.x), right = Math.abs(x - hi.x);
+      const back = Math.abs(z - lo.z), front = Math.abs(z - hi.z);
+      const faceX = Math.min(left, right) < Math.min(back, front);
+      const nx = faceX ? (left < right ? -1 : 1) : 0;
+      const nz = faceX ? 0 : (back < front ? -1 : 1);
+      const gap = Math.max(gapX, gapZ);
+      const contact = smooth((radius - gap) / Math.max(0.05, radius));
+      const above = 1 - smooth((y - hi.y) / Math.max(0.04, radius * 0.55));
+      const below = smooth((y - lo.y + radius * 0.45) / Math.max(0.04, radius * 0.45));
+      const strength = contact * above * below;
+      const sign = Math.sin(seed + (faceX ? 1.7 : 3.1)) >= 0 ? 1 : -1;
+      forceX += (nx * 0.55 - nz * sign * 0.72) * strength;
+      forceZ += (nz * 0.55 + nx * sign * 0.72) * strength;
+      forceY = Math.max(forceY, 1.85 * strength);
+      strongest = Math.max(strongest, strength);
+    }
+    const response = 1 - Math.exp(-dt * (strongest ? 12 : 5));
+    state[offset + 3] += (forceX - state[offset + 3]) * response;
+    state[offset + 4] += (forceY - state[offset + 4]) * response;
+    state[offset + 5] += (forceZ - state[offset + 5]) * response;
+    state[offset] += state[offset + 3] * dt;
+    state[offset + 1] += state[offset + 4] * dt;
+    state[offset + 2] += state[offset + 5] * dt;
+    flowNext.set(point.x + state[offset], point.y + state[offset + 1], point.z + state[offset + 2]);
+    if (state[offset + 9]) flowPrevious.set(state[offset + 6], state[offset + 7], state[offset + 8]);
+    else { flowPrevious.copyFrom(point); state[offset + 9] = 1; }
+    // A wide ribbon section can move much faster than the air current as its
+    // source falls. Sweep its center too, retaining slide along the first face
+    // instead of letting buoyancy pull it through an underside or a corner.
+    for (let pass = 0; pass < 3; pass++) {
+      let first = 2, hitAxis = -1, hitSign = 0, hitPlane = 0;
+      for (const body of bodyMask.bodies) {
+        if (body.enabled === false) continue;
+        const lo = body.minimum, hi = body.maximum;
+        if (flowPrevious.x > lo.x && flowPrevious.x < hi.x && flowPrevious.y > lo.y && flowPrevious.y < hi.y && flowPrevious.z > lo.z && flowPrevious.z < hi.z) {
+          // A newborn, still-transparent sample may start within a broad face.
+          // Put its initial path on the nearest exit before it becomes visible.
+          let nearest = Infinity, axis = 0, sign = -1, plane = 0;
+          for (let k = 0; k < 3; k++) {
+            const p = k === 0 ? flowPrevious.x : k === 1 ? flowPrevious.y : flowPrevious.z;
+            const low = k === 0 ? lo.x : k === 1 ? lo.y : lo.z, high = k === 0 ? hi.x : k === 1 ? hi.y : hi.z;
+            if (p - low < nearest) { nearest = p - low; axis = k; sign = -1; plane = low; }
+            if (high - p < nearest) { nearest = high - p; axis = k; sign = 1; plane = high; }
+          }
+          if (axis === 0) flowPrevious.x = flowNext.x = plane + sign * 0.006;
+          else if (axis === 1) flowPrevious.y = flowNext.y = plane + sign * 0.006;
+          else flowPrevious.z = flowNext.z = plane + sign * 0.006;
+        }
+        let enter = 0, leave = 1, axis = -1, sign = 0, plane = 0;
+        for (let k = 0; k < 3; k++) {
+          const p = k === 0 ? flowPrevious.x : k === 1 ? flowPrevious.y : flowPrevious.z;
+          const end = k === 0 ? flowNext.x : k === 1 ? flowNext.y : flowNext.z;
+          const low = k === 0 ? lo.x : k === 1 ? lo.y : lo.z, high = k === 0 ? hi.x : k === 1 ? hi.y : hi.z;
+          const delta = end - p;
+          if (Math.abs(delta) < 1e-8) { if (p < low || p > high) { leave = -1; break; } continue; }
+          const near = ((delta > 0 ? low : high) - p) / delta;
+          const far = ((delta > 0 ? high : low) - p) / delta;
+          if (near >= enter) { enter = near; axis = k; sign = delta > 0 ? -1 : 1; plane = delta > 0 ? low : high; }
+          leave = Math.min(leave, far);
+        }
+        if (axis >= 0 && enter <= leave && enter >= 0 && enter <= 1 && enter < first) {
+          first = enter; hitAxis = axis; hitSign = sign; hitPlane = plane;
+        }
+      }
+      if (hitAxis < 0) break;
+      if (hitAxis === 0) flowNext.x = hitPlane + hitSign * 0.006;
+      else if (hitAxis === 1) flowNext.y = hitPlane + hitSign * 0.006;
+      else flowNext.z = hitPlane + hitSign * 0.006;
+      if (state[offset + 3 + hitAxis] * hitSign < 0) state[offset + 3 + hitAxis] = 0;
+    }
+    state[offset] = flowNext.x - point.x; state[offset + 1] = flowNext.y - point.y; state[offset + 2] = flowNext.z - point.z;
+    state[offset + 6] = flowNext.x; state[offset + 7] = flowNext.y; state[offset + 8] = flowNext.z;
+    flowShift.set(state[offset], state[offset + 1], state[offset + 2]);
+  };
   const billowGates = [0.24, 0.40, 0.58], billowDepths = [0.05, 0.32, 0.70];
   const remove = particle => {
     particles.delete(particle); glow?.removeExcludedMesh(particle.mesh);
@@ -214,6 +304,7 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
       emitter: stage === 3 ? emitter : null, previous: position.clone(), previousTime: now, velocity: Vector3.Zero(),
       ribbonPositions: stage === 3 && emitter ? new Float32Array(rp) : null,
       ribbonColors: stage === 3 && emitter ? new Float32Array(rc) : null,
+      flow: stage === 3 ? new Float32Array((emitter ? ribbonRows : 1) * 10) : null, flowTime: now,
     });
   };
   const releaseParticle = (particle, now) => {
@@ -475,7 +566,8 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
     },
     update(now) {
       bodyMask.count = 0; bodyMask.minimum.fill(0);
-      if (bodyMask.root && !bodyMask.root.isDisposed()) {
+      const flowActive = bodyMask.root && !bodyMask.root.isDisposed();
+      if (flowActive) {
         bodyMask.root.computeWorldMatrix(true).invertToRef(bodyMask.inverse);
         for (const body of bodyMask.bodies) {
           if (body.enabled === false || bodyMask.count >= 25) continue;
@@ -495,6 +587,7 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
         const t = (now - particle.start) / particle.duration;
         if (t >= 1 || particle.mesh.isDisposed() || particle.owner?.isDisposed()) { remove(particle); continue; }
         if (t < 0) continue;
+        const flowDt = Math.max(0, Math.min(0.05, (now - particle.flowTime) / 1000)); particle.flowTime = now;
         const spread = Math.sin(t * Math.PI / 2), size = particle.size * (0.65 + spread * 0.7);
         if (particle.ribbonPositions) {
           const inverse = particle.owner.computeWorldMatrix(true).clone().invert();
@@ -551,6 +644,10 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
           const feedingTime = Math.max(0, Math.min(age, (particle.release?.time ?? now) - particle.start));
           const widths = [], alphas = [], dispersions = [];
           const projection = camera ? particle.mesh.computeWorldMatrix(true).multiply(camera.getTransformationMatrix()) : null;
+          if (flowActive) {
+            particle.mesh.computeWorldMatrix(true).multiplyToRef(bodyMask.inverse, flowToBoard);
+            flowToBoard.invertToRef(flowFromBoard);
+          }
           const projected = Vector3.Zero();
           // Reserve the upper half of the texture for a fixed-height cloud.
           // Stretch only the thin connection, not the cap's distance below the
@@ -583,6 +680,21 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
               Math.sin(depth * 31.7 - phase * 0.7 + seconds * 0.9) * 0.40;
             const bend = (eddyX * 0.7 + Math.sin(phase) * 0.3) * (0.4 + width) * turbulence;
             const depthDrift = eddyZ * width * turbulence * 0.65;
+            let meanCurl = 0, meanWarp = 0;
+            for (let column = 0; column < ribbonColumns; column++) {
+              const across = column / (ribbonColumns - 1);
+              flowCurl[column] = Math.sin(height * 22 + across * 9 + particle.dx * 90 + rowAge * 0.001) *
+                Math.sin(across * Math.PI * 2) * Math.sin(height * Math.PI) * width * dispersion * 0.1;
+              flowWarp[column] = Math.sin(across * Math.PI) * Math.sin(depth * 19 - across * 8 + phase + seconds) * width * turbulence * 0.18;
+              meanCurl += flowCurl[column] / ribbonColumns; meanWarp += flowWarp[column] / ribbonColumns;
+            }
+            let flowX = 0, flowY = 0, flowZ = 0;
+            if (flowActive && row > 0 && row < ribbonRows - 1) {
+              Vector3.TransformCoordinatesFromFloatsToRef(bend + meanCurl, alongDistance - length * 0.5, depthDrift + meanWarp, flowToBoard, flowPoint);
+              advect(flowPoint, width * 0.42, particle.flow, row * 10, flowDt, phase);
+              Vector3.TransformNormalToRef(flowShift, flowFromBoard, flowPoint);
+              flowX = flowPoint.x; flowY = flowPoint.y; flowZ = flowPoint.z;
+            }
             let alphaSum = 0;
             widths.push(width); dispersions.push(dispersion);
             for (let column = 0; column < ribbonColumns; column++) {
@@ -597,12 +709,9 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
               const tears = smooth((dispersion - 0.08) / 0.35) * smooth((tearNoise - 0.35) / 0.40);
               const alpha = (1 - smooth((dispersion - threshold) / 0.54)) * (1 - tears * 0.94);
               const id = row * ribbonColumns + column;
-              const curl = Math.sin(height * 22 + across * 9 + particle.dx * 90 + rowAge * 0.001) *
-                Math.sin(across * Math.PI * 2) * Math.sin(height * Math.PI) * width * dispersion * 0.1;
-              particle.ribbonPositions[id * 3] = bend + (across - 0.5) * width + curl;
-              particle.ribbonPositions[id * 3 + 1] = alongDistance - length * 0.5;
-              particle.ribbonPositions[id * 3 + 2] = depthDrift + Math.sin(across * Math.PI) *
-                Math.sin(depth * 19 - across * 8 + phase + seconds) * width * turbulence * 0.18;
+              particle.ribbonPositions[id * 3] = bend + (across - 0.5) * width + flowCurl[column] + flowX;
+              particle.ribbonPositions[id * 3 + 1] = alongDistance - length * 0.5 + flowY;
+              particle.ribbonPositions[id * 3 + 2] = depthDrift + flowZ + flowWarp[column];
               let viewFade = 1;
               if (projection) {
                 Vector3.TransformCoordinatesFromFloatsToRef(particle.ribbonPositions[id * 3], particle.ribbonPositions[id * 3 + 1], particle.ribbonPositions[id * 3 + 2], projection, projected);
@@ -622,6 +731,14 @@ export function createTerrainDust(scene, { reducedMotion = false, glow } = {}) {
         } else {
           particle.anchor.position.set(particle.x + particle.dx * spread, particle.y + particle.rise * spread, particle.z + particle.dz * spread);
           const puffSize = particle.billow ? particle.size * (0.65 + spread * 1.15) : size;
+          if (particle.stage === 3 && flowActive) {
+            particle.owner.computeWorldMatrix(true).multiplyToRef(bodyMask.inverse, flowToBoard);
+            flowToBoard.invertToRef(flowFromBoard);
+            Vector3.TransformCoordinatesToRef(particle.anchor.position, flowToBoard, flowPoint);
+            advect(flowPoint, puffSize * 0.42, particle.flow, 0, flowDt, particle.dx * 17 + particle.dz * 29);
+            Vector3.TransformNormalToRef(flowShift, flowFromBoard, flowPoint);
+            particle.anchor.position.addInPlace(flowPoint);
+          }
           const sideOutlet = particle.stage === 2 && particle.mesh.metadata.dustOutlet === 'side';
           const topOutlet = particle.stage === 2 && particle.mesh.metadata.dustOutlet === 'top';
           particle.mesh.scaling.set(puffSize, puffSize * ((sideOutlet ? 0.85 : topOutlet ? 0.75 : 0.55) + 0.15 * t), 1);
